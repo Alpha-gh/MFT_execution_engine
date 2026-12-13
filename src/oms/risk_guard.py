@@ -202,8 +202,26 @@ class RiskGuard:
 
         self.peak_equity_usd = float(initial_capital_usd)
         self.current_drawdown_pct = 0.0
+        self._last_pnl_usd = 0.0
         self.last_heartbeat_ts = time.monotonic()
         self.kill_switch = KillSwitch()
+
+    @property
+    def max_drawdown_usd(self) -> float:
+        """Dollar drawdown threshold that triggers the KillSwitch."""
+        return self.initial_capital_usd * (self.max_drawdown_pct / 100.0)
+
+    def configure_for_account_size(self, account_size_usd: float) -> None:
+        """Scale notional caps and 2% drawdown baseline proportionally to account size."""
+        acct = float(account_size_usd)
+        if acct < 100.0:
+            raise ValueError(f"account_size_usd must be >= 100.0, got {account_size_usd}")
+        self.initial_capital_usd = acct
+        self.max_notional_usd = 1.00 * acct
+        self.max_order_notional_usd = 0.20 * acct
+        self.max_drawdown_pct = 2.0
+        self.peak_equity_usd = max(acct, acct + self._last_pnl_usd)
+        self.update_equity(self._last_pnl_usd)
 
     def record_heartbeat(self, ts: float | None = None) -> None:
         self.last_heartbeat_ts = time.monotonic() if ts is None else float(ts)
@@ -221,7 +239,8 @@ class RiskGuard:
 
     def update_equity(self, total_pnl_usd: float) -> float:
         """Update equity high-water mark and trip KillSwitch on drawdown breach."""
-        equity = self.initial_capital_usd + float(total_pnl_usd)
+        self._last_pnl_usd = float(total_pnl_usd)
+        equity = self.initial_capital_usd + self._last_pnl_usd
         if equity > self.peak_equity_usd:
             self.peak_equity_usd = equity
         dd_pct = (

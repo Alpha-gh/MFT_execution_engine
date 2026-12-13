@@ -49,6 +49,24 @@ class AvellanedaStoikovController:
         self.pull_snr_threshold = float(pull_snr_threshold)
         self.vol_spread_mult = float(vol_spread_mult)
 
+    def configure_for_account_size(self, account_size_usd: float) -> None:
+        """Scale clip size (10%) and max inventory cap (100%) to account equity."""
+        acct = float(account_size_usd)
+        if acct < 100.0:
+            raise ValueError(f"account_size_usd must be >= 100.0, got {account_size_usd}")
+        self.max_inventory_usd = acct
+        self.clip_usd = 0.10 * acct
+
+    def compute_order_qty(self, quote_price: float) -> float:
+        """Compute rounded order quantity from dynamic clip_usd."""
+        if quote_price <= 0.0:
+            raise ValueError(f"quote_price must be positive, got {quote_price}")
+        return round(self.clip_usd / float(quote_price), 4)
+
+    def normalize_inventory(self, inventory_usd: float) -> float:
+        """Normalize USD inventory into [-1, 1] relative to max_inventory_usd."""
+        return max(-1.0, min(1.0, float(inventory_usd) / max(self.max_inventory_usd, 1e-8)))
+
     def quote(
         self,
         mid_price: float,

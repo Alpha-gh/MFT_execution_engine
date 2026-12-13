@@ -33,6 +33,10 @@ def test_fastapi_endpoints_and_websocket_stream() -> None:
         assert "MFT Alpha" in r_home.text
         assert "data:image/svg+xml" in r_home.text
         assert "LIVE 1 Hz" in r_home.text
+        assert "activeOrdersBody" in r_home.text
+        assert "recentFillsBody" in r_home.text
+        assert "accountSelect" in r_home.text
+        assert "customAccountInput" in r_home.text
 
         r_fav = client.get("/favicon.ico")
         assert r_fav.status_code == 204
@@ -52,11 +56,24 @@ def test_fastapi_endpoints_and_websocket_stream() -> None:
         assert r_reset.status_code == 200
         assert r_reset.json()["states"]["SOLUSDT"]["kill_switch_tripped"] is False
 
-        # 4. WS /ws/live
-        with client.websocket_connect("/ws/live?symbol=SOLUSDT&mode=replay&speed=50") as ws:
+        # 3b. POST /api/account-size (50k)
+        r_acct = client.post("/api/account-size", json={"symbol": "SOLUSDT", "account_size_usd": 50000.0})
+        assert r_acct.status_code == 200
+        sol_cfg = r_acct.json()["updated"]["SOLUSDT"]
+        assert sol_cfg["clip_usd"] == 5000.0
+        assert sol_cfg["max_inventory_usd"] == 50000.0
+        assert sol_cfg["max_drawdown_usd"] == 1000.0
+
+        # 4. WS /ws/live with account_size=50000
+        with client.websocket_connect("/ws/live?symbol=SOLUSDT&mode=replay&speed=50&account_size=50000") as ws:
             frame = ws.receive_json()
             required_keys = {
                 "timestamp",
+                "account_size_usd",
+                "clip_usd",
+                "max_inventory_usd",
+                "max_drawdown_usd",
+                "net_pnl_pct",
                 "mid_price",
                 "bid_quote",
                 "ask_quote",
@@ -66,12 +83,20 @@ def test_fastapi_endpoints_and_websocket_stream() -> None:
                 "inventory_usd",
                 "inventory_pct",
                 "open_orders_count",
+                "active_orders",
+                "recent_fills",
                 "psi_score",
                 "drift_status",
                 "kill_switch_tripped",
                 "attribution",
             }
             assert required_keys <= set(frame.keys())
+            assert frame["account_size_usd"] == 50000.0
+            assert frame["clip_usd"] == 5000.0
+            assert frame["max_inventory_usd"] == 50000.0
+            assert frame["max_drawdown_usd"] == 1000.0
+            if frame["active_orders"]:
+                assert abs(frame["active_orders"][0]["notional_usd"] - 5000.0) < 250.0
             assert {
                 "net_pnl",
                 "spread_capture",

@@ -46,7 +46,7 @@
       align-items: center;
       gap: 10px;
     }
-    select, button, input[type="range"] {
+    select, button, input[type="range"], input[type="number"] {
       background: #1a2234;
       color: var(--text);
       border: 1px solid var(--border);
@@ -55,6 +55,7 @@
       font-size: 0.85rem;
       cursor: pointer;
     }
+    input[type="number"] { width: 110px; cursor: text; }
     button.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
     button.kill-btn { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 700; }
     button.kill-btn.tripped { background: var(--green); border-color: var(--green); color: #052e16; }
@@ -125,6 +126,69 @@
     canvas { width: 100%; height: 320px; display: block; background: #090d14; border-radius: 6px; }
     .legend { display: flex; gap: 12px; font-size: 0.75rem; color: var(--muted); }
     .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+    .quote-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      margin-top: 5px;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+    .q-badge {
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: #1a2234;
+    }
+    .q-badge.mid { color: #93c5fd; border-color: #1d4ed8; background: #0f172a; }
+    .q-badge.bid { color: #6ee7b7; border-color: #059669; background: #064e3b; }
+    .q-badge.ask { color: #fca5a5; border-color: #dc2626; background: #450a0a; }
+    .q-badge.pulled { color: #fde68a; border-color: #d97706; background: #451a03; }
+
+    .blotter-grid {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 1080px) { .blotter-grid { grid-template-columns: 1fr; } }
+    .blotter-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      overflow-x: auto;
+    }
+    .blotter-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.77rem;
+      margin-top: 8px;
+    }
+    .blotter-table th {
+      text-align: left;
+      color: var(--muted);
+      font-weight: 600;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+      text-transform: uppercase;
+      font-size: 0.70rem;
+    }
+    .blotter-table td {
+      padding: 6px 8px;
+      border-bottom: 1px solid #161e2e;
+      white-space: nowrap;
+    }
+    .pill {
+      display: inline-block;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-size: 0.70rem;
+      font-weight: 700;
+    }
+    .pill.buy { background: #064e3b; color: #6ee7b7; }
+    .pill.sell { background: #450a0a; color: #fca5a5; }
+    .pill.open { background: #1e3a8a; color: #93c5fd; }
     .footer-card {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -151,6 +215,18 @@
         <option value="replay" selected>Out-of-Sample Replay</option>
         <option value="live">Live Market Paper</option>
       </select>
+      <div class="speed-wrap">
+        <span>Acct:</span>
+        <select id="accountSelect" title="Account Size (USD)">
+          <option value="1000">$1,000</option>
+          <option value="5000">$5,000</option>
+          <option value="10000" selected>$10,000</option>
+          <option value="25000">$25,000</option>
+          <option value="100000">$100,000</option>
+          <option value="custom">Custom...</option>
+        </select>
+        <input id="customAccountInput" type="number" min="100" step="100" value="10000" style="display:none;" />
+      </div>
       <div id="speedWrap" class="speed-wrap">
         <span>Speed:</span>
         <input id="speedSlider" type="range" min="1" max="50" value="15" />
@@ -167,12 +243,12 @@
   <div class="kpi-grid">
     <div class="kpi-card">
       <div class="kpi-label">Net PnL ($)</div>
-      <div id="kpiNetPnl" class="kpi-val">$0.00</div>
+      <div id="kpiNetPnl" class="kpi-val">$0.00 / +0.00%</div>
       <div id="kpiTs" class="kpi-sub">--</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Inventory Exposure</div>
-      <div id="kpiInv" class="kpi-val">$0.00</div>
+      <div id="kpiInv" class="kpi-val">$0 / $10,000</div>
       <div id="kpiInvPct" class="kpi-sub">0.0% of max</div>
     </div>
     <div class="kpi-card">
@@ -183,7 +259,11 @@
     <div class="kpi-card">
       <div class="kpi-label">Active OMS Orders</div>
       <div id="kpiOrders" class="kpi-val">0</div>
-      <div id="kpiQuotes" class="kpi-sub">Bid: -- | Ask: --</div>
+      <div id="kpiQuotes" class="quote-badges">
+        <span class="q-badge mid">Mid: --</span>
+        <span class="q-badge bid">Bid: --</span>
+        <span class="q-badge ask">Ask: --</span>
+      </div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">PSI Drift Guard</div>
@@ -193,7 +273,7 @@
     <div class="kpi-card">
       <div class="kpi-label">Signal-to-Noise (SNR)</div>
       <div id="kpiSnr" class="kpi-val">0.000</div>
-      <div id="kpiKillState" class="kpi-sub">KillSwitch: ARMED</div>
+      <div id="kpiKillState" class="kpi-sub">KillSwitch: ARMED (-$200.00 max DD)</div>
     </div>
   </div>
 
@@ -218,6 +298,52 @@
     </div>
   </div>
 
+  <div class="blotter-grid">
+    <div class="blotter-card">
+      <div class="chart-header">
+        <span>Live OMS Active Resting Orders</span>
+        <span id="restingCountBadge" style="font-size:0.78rem; color:var(--muted)">0 Open</span>
+      </div>
+      <table class="blotter-table">
+        <thead>
+          <tr>
+            <th>Client Order ID</th>
+            <th>Symbol</th>
+            <th>Side</th>
+            <th>Limit Price ($)</th>
+            <th>Qty</th>
+            <th>Notional ($)</th>
+            <th>Dist (bps)</th>
+            <th>State</th>
+          </tr>
+        </thead>
+        <tbody id="activeOrdersBody">
+          <tr><td colspan="8" style="color:var(--muted)">No active resting orders</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="blotter-card">
+      <div class="chart-header">
+        <span>Recent Fills Log</span>
+        <span id="fillsCountBadge" style="font-size:0.78rem; color:var(--muted)">0 Fills</span>
+      </div>
+      <table class="blotter-table">
+        <thead>
+          <tr>
+            <th>Timestamp</th>
+            <th>Side</th>
+            <th>Fill Price ($)</th>
+            <th>Qty</th>
+            <th>Fee/Rebate ($)</th>
+          </tr>
+        </thead>
+        <tbody id="recentFillsBody">
+          <tr><td colspan="5" style="color:var(--muted)">No fills yet</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <div class="footer-card" id="offlineSummary">
     Loading offline 30-day benchmark &amp; attribution summary...
   </div>
@@ -232,10 +358,44 @@
     const $ = (id) => document.getElementById(id);
     const symbolEl = $("symbolSelect");
     const modeEl = $("modeSelect");
+    const accountEl = $("accountSelect");
+    const customAccountEl = $("customAccountInput");
     const speedEl = $("speedSlider");
     const speedValEl = $("speedVal");
     const toggleBtn = $("toggleBtn");
     const killBtn = $("killBtn");
+
+    function getAccountSizeUsd() {
+      if (accountEl.value === "custom") {
+        const val = Number(customAccountEl.value);
+        return Number.isFinite(val) && val >= 100 ? val : 10000;
+      }
+      return Number(accountEl.value) || 10000;
+    }
+
+    async function applyAccountSize() {
+      const acctSize = getAccountSizeUsd();
+      const sym = symbolEl.value;
+      $("kpiInv").textContent = `$0 / $${acctSize.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
+      $("kpiKillState").textContent = `KillSwitch: ${killTripped ? "TRIPPED" : "ARMED"} (-$${(0.02 * acctSize).toFixed(2)} max DD)`;
+      if (running) {
+        await fetch("/api/account-size", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ symbol: sym, account_size_usd: acctSize }),
+        });
+      }
+    }
+
+    accountEl.addEventListener("change", () => {
+      const isCustom = accountEl.value === "custom";
+      customAccountEl.style.display = isCustom ? "inline-block" : "none";
+      if (!isCustom) {
+        customAccountEl.value = accountEl.value;
+      }
+      applyAccountSize();
+    });
+    customAccountEl.addEventListener("change", () => applyAccountSize());
 
     speedEl.addEventListener("input", () => {
       speedValEl.textContent = `${speedEl.value}/s`;
@@ -276,11 +436,18 @@
       }
     });
 
-    function updateKillUi(tripped) {
+    let currentMaxDrawdownUsd = 200.0;
+
+    function updateKillUi(tripped, maxDdUsd = null) {
       killTripped = Boolean(tripped);
+      if (maxDdUsd !== null && maxDdUsd !== undefined) {
+        currentMaxDrawdownUsd = Number(maxDdUsd);
+      } else {
+        currentMaxDrawdownUsd = 0.02 * getAccountSizeUsd();
+      }
       killBtn.textContent = killTripped ? "RESET KILL SWITCH" : "TRIP KILL SWITCH";
       killBtn.classList.toggle("tripped", killTripped);
-      $("kpiKillState").textContent = `KillSwitch: ${killTripped ? "TRIPPED" : "ARMED"}`;
+      $("kpiKillState").textContent = `KillSwitch: ${killTripped ? "TRIPPED" : "ARMED"} (-$${currentMaxDrawdownUsd.toFixed(2)} max DD)`;
       $("kpiKillState").className = `kpi-sub ${killTripped ? "neg" : ""}`;
     }
 
@@ -288,7 +455,8 @@
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const isLive = modeEl.value === "live";
       const speedParam = isLive ? 1 : speedEl.value;
-      const url = `${proto}://${location.host}/ws/live?symbol=${symbolEl.value}&mode=${modeEl.value}&speed=${speedParam}`;
+      const acctSize = getAccountSizeUsd();
+      const url = `${proto}://${location.host}/ws/live?symbol=${symbolEl.value}&mode=${modeEl.value}&speed=${speedParam}&account_size=${acctSize}`;
       history.length = 0;
       $("liveWarningBanner").style.display = "none";
       ws = new WebSocket(url);
@@ -328,30 +496,86 @@
       toggleBtn.textContent = "Start Stream";
     }
 
+    function fmtUsd(v) {
+      if (v === null || v === undefined || Number.isNaN(v)) return "--";
+      const decimals = Math.abs(v) >= 100 ? 2 : 4;
+      return `$${Number(v).toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals })}`;
+    }
+
     function updateDashboard(f) {
       const net = f.attribution.net_pnl;
-      $("kpiNetPnl").textContent = `${net >= 0 ? "+" : "-"}$${Math.abs(net).toFixed(2)}`;
+      const netPct = Number(f.net_pnl_pct || 0.0);
+      $("kpiNetPnl").textContent = `${net >= 0 ? "+" : "-"}$${Math.abs(net).toFixed(2)} / ${netPct >= 0 ? "+" : ""}${netPct.toFixed(2)}%`;
       $("kpiNetPnl").className = `kpi-val ${net >= 0 ? "pos" : "neg"}`;
       $("kpiTs").textContent = f.timestamp.slice(0, 19).replace("T", " ");
 
-      $("kpiInv").textContent = `$${f.inventory_usd.toFixed(0)}`;
+      const maxInv = Number(f.max_inventory_usd || getAccountSizeUsd());
+      $("kpiInv").textContent = `$${f.inventory_usd.toFixed(0)} / $${maxInv.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
       $("kpiInvPct").textContent = `${f.inventory_pct.toFixed(1)}% of max`;
 
       $("kpiAlpha").textContent = `${f.mu_bps >= 0 ? "+" : ""}${f.mu_bps.toFixed(2)} / ${f.sigma_bps.toFixed(2)} bps`;
       $("kpiOrders").textContent = f.open_orders_count;
-      const bStr = f.bid_quote !== null ? f.bid_quote.toFixed(2) : "PULLED";
-      const aStr = f.ask_quote !== null ? f.ask_quote.toFixed(2) : "PULLED";
-      $("kpiQuotes").textContent = `Bid: ${bStr} | Ask: ${aStr}`;
+
+      const mid = f.mid_price;
+      const bidHtml = f.bid_quote !== null
+        ? `<span class="q-badge bid">Bid: ${fmtUsd(f.bid_quote)} (${(((f.bid_quote - mid) / mid) * 1e4).toFixed(1)} bps)</span>`
+        : `<span class="q-badge pulled">Bid: PULLED</span>`;
+      const askHtml = f.ask_quote !== null
+        ? `<span class="q-badge ask">Ask: ${fmtUsd(f.ask_quote)} (+${(((f.ask_quote - mid) / mid) * 1e4).toFixed(1)} bps)</span>`
+        : `<span class="q-badge pulled">Ask: PULLED</span>`;
+      $("kpiQuotes").innerHTML = `<span class="q-badge mid">Mid: ${fmtUsd(mid)}</span>${bidHtml}${askHtml}`;
 
       $("kpiDrift").textContent = f.drift_status;
       $("kpiDrift").className = `kpi-val ${f.drift_status === "OK" ? "pos" : (f.drift_status === "DRIFT_WARNING" ? "warn" : "neg")}`;
       $("kpiPsi").textContent = `PSI: ${f.psi_score.toFixed(4)}`;
 
       $("kpiSnr").textContent = f.snr.toFixed(3);
-      updateKillUi(f.kill_switch_tripped);
+      updateKillUi(f.kill_switch_tripped, f.max_drawdown_usd);
 
       drawPriceChart();
       drawAttributionChart(f.attribution);
+      renderBlotter(f.active_orders || [], f.recent_fills || []);
+    }
+
+    function renderBlotter(orders, fills) {
+      $("restingCountBadge").textContent = `${orders.length} Open`;
+      const ordBody = $("activeOrdersBody");
+      if (!orders.length) {
+        ordBody.innerHTML = `<tr><td colspan="8" style="color:var(--muted)">No active resting orders</td></tr>`;
+      } else {
+        ordBody.innerHTML = orders.map((o) => {
+          const sideCls = o.side === "BUY" ? "buy" : "sell";
+          const distStr = `${o.distance_bps >= 0 ? "+" : ""}${o.distance_bps.toFixed(2)}`;
+          return `<tr>
+            <td>${o.client_order_id}</td>
+            <td>${o.symbol}</td>
+            <td><span class="pill ${sideCls}">${o.side}</span></td>
+            <td>${fmtUsd(o.price)}</td>
+            <td>${o.qty.toFixed(4)}</td>
+            <td>$${o.notional_usd.toFixed(2)}</td>
+            <td>${distStr} bps</td>
+            <td><span class="pill open">${o.state}</span></td>
+          </tr>`;
+        }).join("");
+      }
+
+      $("fillsCountBadge").textContent = `${fills.length} Recent`;
+      const fillBody = $("recentFillsBody");
+      if (!fills.length) {
+        fillBody.innerHTML = `<tr><td colspan="5" style="color:var(--muted)">No fills yet</td></tr>`;
+      } else {
+        fillBody.innerHTML = fills.slice(0, 12).map((fl) => {
+          const sideCls = fl.side === "BUY" ? "buy" : "sell";
+          const feeColor = fl.fee_usd <= 0 ? "pos" : "neg";
+          return `<tr>
+            <td>${String(fl.timestamp).slice(11, 19)}</td>
+            <td><span class="pill ${sideCls}">${fl.side}</span></td>
+            <td>${fmtUsd(fl.price)}</td>
+            <td>${Number(fl.qty).toFixed(4)}</td>
+            <td class="${feeColor}">${fl.fee_usd <= 0 ? "+" : "-"}$${Math.abs(fl.fee_usd).toFixed(4)}</td>
+          </tr>`;
+        }).join("");
+      }
     }
 
     function drawPriceChart() {
@@ -372,16 +596,24 @@
       const maxV = Math.max(...vals);
       const span = Math.max(maxV - minV, 1e-6);
       const pad = 20 * devicePixelRatio;
+      const rightAxisW = 94 * devicePixelRatio;
+      const plotW = w - pad - rightAxisW;
 
-      const xOf = (i) => pad + (i / (MAX_POINTS - 1)) * (w - 2 * pad);
+      const xOf = (i) => pad + (i / (MAX_POINTS - 1)) * plotW;
       const yOf = (v) => h - pad - ((v - minV) / span) * (h - 2 * pad);
 
-      // Grid
-      ctx.strokeStyle = "#1f2937";
-      ctx.lineWidth = 1;
+      // Horizontal gridlines with right-aligned USD price axis labels
+      ctx.font = `${10 * devicePixelRatio}px monospace`;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
       for (let g = 0; g <= 4; g++) {
         const y = pad + (g / 4) * (h - 2 * pad);
-        ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - pad, y); ctx.stroke();
+        const priceTick = maxV - (g / 4) * span;
+        ctx.strokeStyle = "#1f2937";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(pad + plotW, y); ctx.stroke();
+        ctx.fillStyle = "#6b7280";
+        ctx.fillText(fmtUsd(priceTick), w - 6 * devicePixelRatio, y);
       }
 
       const drawSeries = (key, color, width) => {
@@ -402,6 +634,37 @@
       drawSeries("bid_quote", "#10b981", 1.5);
       drawSeries("ask_quote", "#ef4444", 1.5);
       drawSeries("mid_price", "#3b82f6", 2.2);
+
+      // Live price tag pills on the right edge for Ask (Red), Mid (Blue), Bid (Green)
+      const latest = history[history.length - 1];
+      const tagSpecs = [
+        { val: latest.ask_quote, bg: "#7f1d1d", fg: "#fecaca", border: "#ef4444" },
+        { val: latest.mid_price, bg: "#1e3a8a", fg: "#dbeafe", border: "#3b82f6" },
+        { val: latest.bid_quote, bg: "#064e3b", fg: "#d1fae5", border: "#10b981" },
+      ].filter((t) => t.val !== null && t.val !== undefined);
+
+      tagSpecs.sort((a, b) => yOf(a.val) - yOf(b.val));
+      const boxH = 16 * devicePixelRatio;
+      const boxW = 84 * devicePixelRatio;
+      let lastY = -Infinity;
+      for (const tag of tagSpecs) {
+        let y = Math.max(pad, Math.min(h - pad, yOf(tag.val)));
+        if (y - lastY < boxH + 2 * devicePixelRatio) {
+          y = lastY + boxH + 2 * devicePixelRatio;
+        }
+        lastY = y;
+        const bx = pad + plotW + 4 * devicePixelRatio;
+        const by = y - boxH / 2;
+        ctx.fillStyle = tag.bg;
+        ctx.strokeStyle = tag.border;
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, boxW, boxH);
+        ctx.strokeRect(bx, by, boxW, boxH);
+        ctx.fillStyle = tag.fg;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(fmtUsd(tag.val), bx + boxW / 2, y);
+      }
     }
 
     function drawAttributionChart(attr) {

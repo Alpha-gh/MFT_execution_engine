@@ -9,6 +9,7 @@ import time
 import numpy as np
 import pytest
 
+from src.execution.avellaneda_stoikov import AvellanedaStoikovController
 from src.oms.exchange_adapter import BinanceTestnetAdapter, LivePaperAdapter
 from src.oms.order_manager import (
     InvalidOrderTransitionError,
@@ -197,3 +198,35 @@ def test_binance_testnet_adapter_signing() -> None:
     assert len(signed["signature"]) == 64
     assert "timestamp" in signed
     asyncio.run(adapter.close())
+
+
+def test_account_size_50k_scaling_and_2pct_kill_switch() -> None:
+    """Verify configure_for_account_size(50000) scales clip, inventory, and 2% drawdown limit."""
+    ctrl = AvellanedaStoikovController()
+    guard = RiskGuard()
+
+    with pytest.raises(ValueError):
+        ctrl.configure_for_account_size(50.0)
+    with pytest.raises(ValueError):
+        guard.configure_for_account_size(99.0)
+
+    ctrl.configure_for_account_size(50_000.0)
+    guard.configure_for_account_size(50_000.0)
+
+    assert ctrl.clip_usd == 5_000.0
+    assert ctrl.max_inventory_usd == 50_000.0
+    assert math.isclose(ctrl.compute_order_qty(100.0), 50.0, rel_tol=1e-9)
+
+    assert guard.initial_capital_usd == 50_000.0
+    assert guard.max_notional_usd == 50_000.0
+    assert guard.max_order_notional_usd == 10_000.0
+    assert guard.max_drawdown_usd == 1_000.0
+
+    # -$999 is 1.998% < 2.0% -> stays armed
+    guard.update_equity(-999.0)
+    assert guard.kill_switch.tripped is False
+
+    # -$1,000 is 2.0% -> trips KillSwitch
+    guard.update_equity(-1_000.0)
+    assert guard.kill_switch.tripped is True
+

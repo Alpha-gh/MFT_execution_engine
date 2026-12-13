@@ -18,7 +18,7 @@ import polars as pl
 import torch
 from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sklearn.linear_model import Ridge
 
 from src.execution.avellaneda_stoikov import AvellanedaStoikovController
@@ -49,6 +49,11 @@ CHECKPOINT_PATH = Path("checkpoints/mft_distributional_best.pt")
 class KillSwitchRequest(BaseModel):
     action: Literal["trip", "reset"]
     symbol: str = "SOLUSDT"
+
+
+class AccountSizeRequest(BaseModel):
+    symbol: str = "SOLUSDT"
+    account_size_usd: float = Field(..., ge=100.0)
 
 
 @dataclass
@@ -355,16 +360,53 @@ async def control_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
     return {"action": req.action, "symbol": sym, "states": results}
 
 
+@app.post("/api/account-size")
+async def update_account_size(req: AccountSizeRequest) -> dict[str, Any]:
+    """Dynamically scale quote clip, inventory caps, and 2% drawdown limits."""
+    runtimes: dict[str, SymbolRuntime] = getattr(app.state, "runtimes", {})
+    sym = req.symbol.upper()
+    targets = list(runtimes.values()) if sym == "ALL" else ([runtimes[sym]] if sym in runtimes else [])
+
+    if not targets:
+        raise HTTPException(status_code=404, detail=f"Symbol runtime not found: {sym}")
+
+    updated: dict[str, Any] = {}
+    for rt in targets:
+        rt.controller.configure_for_account_size(req.account_size_usd)
+        rt.risk_guard.configure_for_account_size(req.account_size_usd)
+        await rt.adapter.cancel_all(rt.symbol)
+        for order in rt.order_manager.get_open_orders(rt.symbol):
+            try:
+                if order.state != OrderState.PENDING_CANCEL:
+                    rt.order_manager.transition_order(order.client_order_id, OrderState.PENDING_CANCEL)
+                rt.order_manager.transition_order(order.client_order_id, OrderState.CANCELED)
+            except InvalidOrderTransitionError:
+                pass
+
+        updated[rt.symbol] = {
+            "account_size_usd": rt.risk_guard.initial_capital_usd,
+            "clip_usd": rt.controller.clip_usd,
+            "max_inventory_usd": rt.controller.max_inventory_usd,
+            "max_order_notional_usd": rt.risk_guard.max_order_notional_usd,
+            "max_drawdown_usd": rt.risk_guard.max_drawdown_usd,
+        }
+
+    return {"symbol": sym, "account_size_usd": req.account_size_usd, "updated": updated}
+
+
 @dataclass
 class _SessionAccounting:
     spread_capture: float = 0.0
     fees_total: float = 0.0
     adverse_selection: float = 0.0
     pending_adv_fills: list[tuple[int, float, float]] | None = None
+    recent_fills: deque[dict[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if self.pending_adv_fills is None:
             self.pending_adv_fills = []
+        if self.recent_fills is None:
+            self.recent_fills = deque(maxlen=25)
 
 
 async def _step_oms_and_telemetry(
@@ -406,6 +448,17 @@ async def _step_oms_and_telemetry(
                 (mid - fill_price) if side_sign > 0 else (fill_price - mid)
             )
             acct.pending_adv_fills.append((step_idx, side_sign * fill_qty, mid))
+            acct.recent_fills.appendleft(
+                {
+                    "timestamp": timestamp_str,
+                    "symbol": sym,
+                    "side": fill["side"],
+                    "price": fill_price,
+                    "qty": fill_qty,
+                    "fee_usd": float(fill["fee_usd"]),
+                    "trade_id": fill.get("trade_id", ""),
+                }
+            )
 
     still_pending: list[tuple[int, float, float]] = []
     for f_bar, s_qty, f_mid in acct.pending_adv_fills:
@@ -425,8 +478,8 @@ async def _step_oms_and_telemetry(
 
     drift_rep = rt.drift_monitor.evaluate(drift_window)
     inv_usd = pos.qty * mid
-    inv_pct = (inv_usd / rt.controller.max_inventory_usd) * 100.0
-    norm_q = max(-1.0, min(1.0, inv_usd / rt.controller.max_inventory_usd))
+    inv_pct = (inv_usd / max(rt.controller.max_inventory_usd, 1e-8)) * 100.0
+    norm_q = rt.controller.normalize_inventory(inv_usd)
 
     bid_q: float | None = None
     ask_q: float | None = None
@@ -463,7 +516,9 @@ async def _step_oms_and_telemetry(
         for side, q_price in (("BUY", bid_q), ("SELL", ask_q)):
             if q_price is None:
                 continue
-            qty = rt.controller.clip_usd / q_price
+            qty = rt.controller.compute_order_qty(q_price)
+            if qty <= 0.0:
+                continue
             allowed, _ = guard.validate_order(sym, side, q_price, qty, mid, pos.qty)
             if not allowed:
                 if side == "BUY":
@@ -477,10 +532,33 @@ async def _step_oms_and_telemetry(
 
     directional_alpha = (net_pnl + acct.fees_total - acct.spread_capture) - acct.adverse_selection
 
+    open_orders = om.get_open_orders(sym)
+    active_orders = [
+        {
+            "client_order_id": o.client_order_id,
+            "symbol": o.symbol,
+            "side": o.side,
+            "price": o.price,
+            "qty": o.qty,
+            "notional_usd": o.price * o.qty,
+            "distance_bps": ((o.price - mid) / max(mid, 1e-8)) * 1e4,
+            "state": o.state.value,
+        }
+        for o in open_orders
+    ]
+
+    account_size_usd = guard.initial_capital_usd
+    net_pnl_pct = (100.0 * net_pnl / max(account_size_usd, 1e-8))
+
     frame = {
         "timestamp": timestamp_str,
         "symbol": sym,
         "mode": mode,
+        "account_size_usd": account_size_usd,
+        "clip_usd": rt.controller.clip_usd,
+        "max_inventory_usd": rt.controller.max_inventory_usd,
+        "max_drawdown_usd": guard.max_drawdown_usd,
+        "net_pnl_pct": net_pnl_pct,
         "mid_price": mid,
         "bid_quote": bid_q,
         "ask_quote": ask_q,
@@ -489,7 +567,9 @@ async def _step_oms_and_telemetry(
         "snr": snr,
         "inventory_usd": inv_usd,
         "inventory_pct": inv_pct,
-        "open_orders_count": len(om.get_open_orders(sym)),
+        "open_orders_count": len(open_orders),
+        "active_orders": active_orders,
+        "recent_fills": list(acct.recent_fills),
         "psi_score": drift_rep.mean_psi,
         "drift_status": drift_rep.status.value,
         "kill_switch_tripped": guard.kill_switch.tripped,
@@ -512,6 +592,7 @@ async def websocket_live(
     symbol: str = Query(default="SOLUSDT"),
     mode: str = Query(default="replay"),
     speed: int = Query(default=10, ge=1, le=50),
+    account_size: float = Query(default=10000.0, ge=100.0),
 ) -> None:
     """Stream either real-time exchange live ticks (mode=live) or out-of-sample replay."""
     await websocket.accept()
@@ -523,6 +604,8 @@ async def websocket_live(
         return
 
     rt = runtimes[sym]
+    rt.controller.configure_for_account_size(account_size)
+    rt.risk_guard.configure_for_account_size(account_size)
     rate_limiter = TokenBucketRateLimiter(rate_per_sec=200.0, burst=400)
     om = OrderManager(rate_limiter=rate_limiter)
     adapter = LivePaperAdapter(rate_limiter=rate_limiter, maker_fee_bps=-0.5)
