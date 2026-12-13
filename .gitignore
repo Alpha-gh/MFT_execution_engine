@@ -1,0 +1,17 @@
+# Data & Artifacts
+data/
+checkpoints/
+artifacts/
+
+# Virtual Environments
+.venv/
+env*/
+
+# Python Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
