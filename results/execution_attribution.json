@@ -1,0 +1,165 @@
+{
+  "calibrated_params": {
+    "BTCUSDT": {
+      "base_min_half_spread_bps": 1.0,
+      "gamma": 0.3,
+      "pull_snr_threshold": 0.25,
+      "vol_spread_mult": 0.5,
+      "val_sharpe": 1.9748106332128124,
+      "val_net_pnl_usd": 9.592056634361551,
+      "val_num_fills": 350
+    },
+    "ETHUSDT": {
+      "base_min_half_spread_bps": 4.0,
+      "gamma": 0.05,
+      "pull_snr_threshold": 0.15,
+      "vol_spread_mult": 0.5,
+      "val_sharpe": 17.805085244916196,
+      "val_net_pnl_usd": 1019.8401813108194,
+      "val_num_fills": 9893
+    },
+    "SOLUSDT": {
+      "base_min_half_spread_bps": 6.0,
+      "gamma": 0.15,
+      "pull_snr_threshold": 0.15,
+      "vol_spread_mult": 0.5,
+      "val_sharpe": 7.729505182305749,
+      "val_net_pnl_usd": 1037.96078208927,
+      "val_num_fills": 1032
+    }
+  },
+  "fee_tiers": {
+    "institutional_maker": {
+      "label": "Institutional Maker (-0.5 bps)",
+      "maker_fee_bps": -0.5,
+      "symbols": {
+        "BTCUSDT": {
+          "net_pnl_usd": -16.137146384111826,
+          "spread_capture_usd": 106.91700996954648,
+          "directional_alpha_usd": 34.229259125699,
+          "adverse_selection_usd": -163.98341547935732,
+          "fees_usd": -6.7,
+          "annualized_sharpe": -7.835532034229234,
+          "sortino_ratio": -8.028967305280023,
+          "max_drawdown_pct": 0.24758548892583124,
+          "win_rate": 0.4552238805970149,
+          "total_volume_usd": 134000.0,
+          "inventory_mean_utilization": 0.0019374094091997333,
+          "inventory_max_utilization": 0.19832519653154443,
+          "num_fills": 134,
+          "num_buys": 67,
+          "num_sells": 67
+        },
+        "ETHUSDT": {
+          "net_pnl_usd": 119.93554025087155,
+          "spread_capture_usd": 2279.71702283455,
+          "directional_alpha_usd": 765.5070842388973,
+          "adverse_selection_usd": -3126.5824293677797,
+          "fees_usd": -201.29386254520423,
+          "annualized_sharpe": 4.464419541239798,
+          "sortino_ratio": 5.803642655468622,
+          "max_drawdown_pct": 2.3999752590327903,
+          "win_rate": 0.5080465461747957,
+          "total_volume_usd": 4025877.250904084,
+          "inventory_mean_utilization": 0.3200031256307189,
+          "inventory_max_utilization": 1.0031355124117505,
+          "num_fills": 4039,
+          "num_buys": 2018,
+          "num_sells": 2021
+        },
+        "SOLUSDT": {
+          "net_pnl_usd": 404.6112670457223,
+          "spread_capture_usd": 514.5849263150487,
+          "directional_alpha_usd": 520.623889860454,
+          "adverse_selection_usd": -654.3111106603959,
+          "fees_usd": -23.713561530615447,
+          "annualized_sharpe": 14.188611578884428,
+          "sortino_ratio": 20.65501668777329,
+          "max_drawdown_pct": 1.4733651803880132,
+          "win_rate": 0.49375,
+          "total_volume_usd": 474271.2306123089,
+          "inventory_mean_utilization": 0.3433393805949318,
+          "inventory_max_utilization": 1.006164031594251,
+          "num_fills": 480,
+          "num_buys": 237,
+          "num_sells": 243
+        }
+      },
+      "portfolio_totals": {
+        "net_pnl_usd": 508.409660912482,
+        "spread_capture_usd": 2901.218959119145,
+        "directional_alpha_usd": 1320.3602332250503,
+        "adverse_selection_usd": -3944.876955507533,
+        "fees_usd": -231.7074240758197,
+        "total_volume_usd": 4634148.481516393,
+        "num_fills": 4653
+      }
+    },
+    "standard_vip": {
+      "label": "Standard VIP (+1.0 bps)",
+      "maker_fee_bps": 1.0,
+      "symbols": {
+        "BTCUSDT": {
+          "net_pnl_usd": -36.23714638410878,
+          "spread_capture_usd": 106.91700996954648,
+          "directional_alpha_usd": 34.22925912570204,
+          "adverse_selection_usd": -163.98341547935732,
+          "fees_usd": 13.4,
+          "annualized_sharpe": -16.56894933720643,
+          "sortino_ratio": -16.483871960727196,
+          "max_drawdown_pct": 0.37473394084425893,
+          "win_rate": 0.40298507462686567,
+          "total_volume_usd": 134000.0,
+          "inventory_mean_utilization": 0.0019374094091997333,
+          "inventory_max_utilization": 0.19832519653154443,
+          "num_fills": 134,
+          "num_buys": 67,
+          "num_sells": 67
+        },
+        "ETHUSDT": {
+          "net_pnl_usd": -483.94604738518774,
+          "spread_capture_usd": 2279.71702283455,
+          "directional_alpha_usd": 765.5070842384507,
+          "adverse_selection_usd": -3126.5824293677797,
+          "fees_usd": 402.58772509040847,
+          "annualized_sharpe": -17.236750094914147,
+          "sortino_ratio": -19.457102961860084,
+          "max_drawdown_pct": 5.758571176601361,
+          "win_rate": 0.41495419658331273,
+          "total_volume_usd": 4025877.250904084,
+          "inventory_mean_utilization": 0.3200031256307189,
+          "inventory_max_utilization": 1.0031355124117505,
+          "num_fills": 4039,
+          "num_buys": 2018,
+          "num_sells": 2021
+        },
+        "SOLUSDT": {
+          "net_pnl_usd": 333.4705824538235,
+          "spread_capture_usd": 514.5849263150487,
+          "directional_alpha_usd": 520.6238898604015,
+          "adverse_selection_usd": -654.3111106603959,
+          "fees_usd": 47.427123061230894,
+          "annualized_sharpe": 11.718057600723128,
+          "sortino_ratio": 16.78465260510993,
+          "max_drawdown_pct": 1.4810906425715107,
+          "win_rate": 0.4166666666666667,
+          "total_volume_usd": 474271.2306123089,
+          "inventory_mean_utilization": 0.3433393805949318,
+          "inventory_max_utilization": 1.006164031594251,
+          "num_fills": 480,
+          "num_buys": 237,
+          "num_sells": 243
+        }
+      },
+      "portfolio_totals": {
+        "net_pnl_usd": -186.712611315473,
+        "spread_capture_usd": 2901.218959119145,
+        "directional_alpha_usd": 1320.3602332245543,
+        "adverse_selection_usd": -3944.876955507533,
+        "fees_usd": 463.4148481516394,
+        "total_volume_usd": 4634148.481516393,
+        "num_fills": 4653
+      }
+    }
+  }
+}

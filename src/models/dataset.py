@@ -121,6 +121,7 @@ class PurgedSplits:
     test_dataset: MultiAssetMFTDataset
     test_by_symbol: dict[str, MultiAssetMFTDataset]
     feature_cols: list[str]
+    val_by_symbol: dict[str, MultiAssetMFTDataset] | None = None
 
 
 def build_purged_splits(
@@ -142,6 +143,7 @@ def build_purged_splits(
     train_slices: list[_SymbolSequenceSlice] = []
     val_slices: list[_SymbolSequenceSlice] = []
     test_slices: list[_SymbolSequenceSlice] = []
+    val_by_symbol: dict[str, MultiAssetMFTDataset] = {}
     test_by_symbol: dict[str, MultiAssetMFTDataset] = {}
     feature_cols: list[str] | None = None
 
@@ -208,6 +210,7 @@ def build_purged_splits(
         train_slices.append(tr_slice)
         val_slices.append(va_slice)
         test_slices.append(te_slice)
+        val_by_symbol[sym_upper] = MultiAssetMFTDataset([va_slice])
         test_by_symbol[sym_upper] = MultiAssetMFTDataset([te_slice])
 
     return PurgedSplits(
@@ -216,4 +219,5 @@ def build_purged_splits(
         test_dataset=MultiAssetMFTDataset(test_slices),
         test_by_symbol=test_by_symbol,
         feature_cols=feature_cols or [],
+        val_by_symbol=val_by_symbol,
     )

@@ -88,6 +88,10 @@ def fit_predict_baselines(
     """
     x_train, y_train = splits.train_dataset.get_tabular_xy()
     x_val, _ = splits.val_dataset.get_tabular_xy()
+    val_xy = {
+        sym: ds.get_tabular_xy()
+        for sym, ds in (splits.val_by_symbol or {}).items()
+    }
     test_xy = {
         sym: ds.get_tabular_xy() for sym, ds in splits.test_by_symbol.items()
     }
@@ -100,8 +104,16 @@ def fit_predict_baselines(
     )
 
     out: dict[str, dict] = {
-        "ridge": {"val": [], "test_by_symbol": {sym: [] for sym in test_xy}},
-        "lightgbm": {"val": [], "test_by_symbol": {sym: [] for sym in test_xy}},
+        "ridge": {
+            "val": [],
+            "val_by_symbol": {sym: [] for sym in val_xy},
+            "test_by_symbol": {sym: [] for sym in test_xy},
+        },
+        "lightgbm": {
+            "val": [],
+            "val_by_symbol": {sym: [] for sym in val_xy},
+            "test_by_symbol": {sym: [] for sym in test_xy},
+        },
     }
 
     for h_idx, h_name in enumerate(HORIZON_NAMES):
@@ -109,6 +121,8 @@ def fit_predict_baselines(
         ridge = Ridge(alpha=10.0)
         ridge.fit(x_train, y_train[:, h_idx])
         out["ridge"]["val"].append(ridge.predict(x_val))
+        for sym, (x_va, _) in val_xy.items():
+            out["ridge"]["val_by_symbol"][sym].append(ridge.predict(x_va))
         for sym, (x_te, _) in test_xy.items():
             out["ridge"]["test_by_symbol"][sym].append(ridge.predict(x_te))
 
@@ -126,11 +140,17 @@ def fit_predict_baselines(
         )
         lgbm.fit(x_train, y_train[:, h_idx])
         out["lightgbm"]["val"].append(lgbm.predict(x_val))
+        for sym, (x_va, _) in val_xy.items():
+            out["lightgbm"]["val_by_symbol"][sym].append(lgbm.predict(x_va))
         for sym, (x_te, _) in test_xy.items():
             out["lightgbm"]["test_by_symbol"][sym].append(lgbm.predict(x_te))
 
     for model_key in ("ridge", "lightgbm"):
         out[model_key]["val"] = np.column_stack(out[model_key]["val"])
+        out[model_key]["val_by_symbol"] = {
+            sym: np.column_stack(cols)
+            for sym, cols in out[model_key]["val_by_symbol"].items()
+        }
         out[model_key]["test_by_symbol"] = {
             sym: np.column_stack(cols)
             for sym, cols in out[model_key]["test_by_symbol"].items()
