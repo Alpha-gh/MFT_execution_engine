@@ -18,6 +18,7 @@ from src.oms.order_manager import TokenBucketRateLimiter
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_DEMO_BASE_URL = "https://demo-fapi.binance.com"
 TESTNET_BASE_URL = "https://testnet.binancefuture.com"
 
 
@@ -184,7 +185,7 @@ class BinanceTestnetAdapter(BaseExchangeAdapter):
         self,
         api_key: str | None = None,
         api_secret: str | None = None,
-        base_url: str = TESTNET_BASE_URL,
+        base_url: str | None = None,
         rate_limiter: TokenBucketRateLimiter | None = None,
         recv_window: int = 5000,
     ) -> None:
@@ -197,7 +198,12 @@ class BinanceTestnetAdapter(BaseExchangeAdapter):
                 "BINANCE_TESTNET_API_KEY and BINANCE_TESTNET_SECRET environment variables must be set."
             )
 
-        self.base_url = base_url.rstrip("/")
+        resolved_url = (
+            base_url
+            if base_url is not None
+            else os.environ.get("BINANCE_FUTURES_BASE_URL", DEFAULT_DEMO_BASE_URL)
+        )
+        self.base_url = resolved_url.rstrip("/")
         self.rate_limiter = rate_limiter or TokenBucketRateLimiter()
         self.recv_window = int(recv_window)
         self._client = httpx.AsyncClient(

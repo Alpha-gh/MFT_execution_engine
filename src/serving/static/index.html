@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MFT Alpha & Stochastic Execution Terminal</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --border: #1f2937;
+      --text: #e5e7eb;
+      --muted: #9ca3af;
+      --green: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --purple: #8b5cf6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "JetBrains Mono", monospace;
+      padding: 16px;
+      line-height: 1.4;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin-bottom: 16px;
+    }
+    .title-group h1 { font-size: 1.15rem; font-weight: 700; letter-spacing: 0.02em; }
+    .title-group span { font-size: 0.8rem; color: var(--muted); }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    select, button, input[type="range"] {
+      background: #1a2234;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 0.85rem;
+      cursor: pointer;
+    }
+    button.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
+    button.kill-btn { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 700; }
+    button.kill-btn.tripped { background: var(--green); border-color: var(--green); color: #052e16; }
+    .speed-wrap { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
+    .kpi-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .warn { color: var(--amber); }
+
+    .charts-grid {
+      display: grid;
+      grid-template-columns: 2fr 1fr;
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+    @media (max-width: 960px) { .charts-grid { grid-template-columns: 1fr; } }
+    .chart-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+    }
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+    canvas { width: 100%; height: 320px; display: block; background: #090d14; border-radius: 6px; }
+    .legend { display: flex; gap: 12px; font-size: 0.75rem; color: var(--muted); }
+    .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+    .footer-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 16px;
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title-group">
+      <h1>MFT Alpha &amp; Avellaneda-Stoikov Execution Terminal</h1>
+      <span id="connStatus">Disconnected • Ready</span>
+    </div>
+    <div class="controls">
+      <select id="symbolSelect">
+        <option value="SOLUSDT" selected>SOLUSDT</option>
+        <option value="ETHUSDT">ETHUSDT</option>
+        <option value="BTCUSDT">BTCUSDT</option>
+      </select>
+      <select id="modeSelect">
+        <option value="replay" selected>Out-of-Sample Replay</option>
+        <option value="live">Live Market Paper</option>
+      </select>
+      <div class="speed-wrap">
+        <span>Speed:</span>
+        <input id="speedSlider" type="range" min="1" max="50" value="15" />
+        <span id="speedVal">15/s</span>
+      </div>
+      <button id="toggleBtn" class="primary">Start Stream</button>
+      <button id="killBtn" class="kill-btn">TRIP KILL SWITCH</button>
+    </div>
+  </div>
+
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Net PnL ($)</div>
+      <div id="kpiNetPnl" class="kpi-val">$0.00</div>
+      <div id="kpiTs" class="kpi-sub">--</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Inventory Exposure</div>
+      <div id="kpiInv" class="kpi-val">$0.00</div>
+      <div id="kpiInvPct" class="kpi-sub">0.0% of max</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Ensemble Alpha (μ / σ)</div>
+      <div id="kpiAlpha" class="kpi-val">0.00 / 0.00 bps</div>
+      <div class="kpi-sub">120s horizon</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Active OMS Orders</div>
+      <div id="kpiOrders" class="kpi-val">0</div>
+      <div id="kpiQuotes" class="kpi-sub">Bid: -- | Ask: --</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">PSI Drift Guard</div>
+      <div id="kpiDrift" class="kpi-val pos">OK</div>
+      <div id="kpiPsi" class="kpi-sub">PSI: 0.0000</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Signal-to-Noise (SNR)</div>
+      <div id="kpiSnr" class="kpi-val">0.000</div>
+      <div id="kpiKillState" class="kpi-sub">KillSwitch: ARMED</div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="chart-card">
+      <div class="chart-header">
+        <span>Live Price &amp; Asymmetric Quote Envelope</span>
+        <div class="legend">
+          <span><i class="dot" style="background:#3b82f6"></i>Mid Price</span>
+          <span><i class="dot" style="background:#10b981"></i>Bid Quote</span>
+          <span><i class="dot" style="background:#ef4444"></i>Ask Quote</span>
+        </div>
+      </div>
+      <canvas id="priceCanvas"></canvas>
+    </div>
+    <div class="chart-card">
+      <div class="chart-header">
+        <span>Live PnL Attribution ($)</span>
+        <span id="attrNetBadge" style="font-size:0.8rem; color:var(--muted)">Net: $0.00</span>
+      </div>
+      <canvas id="attrCanvas"></canvas>
+    </div>
+  </div>
+
+  <div class="footer-card" id="offlineSummary">
+    Loading offline 30-day benchmark &amp; attribution summary...
+  </div>
+
+  <script>
+    const MAX_POINTS = 150;
+    let ws = null;
+    let running = false;
+    let killTripped = false;
+    const history = [];
+
+    const $ = (id) => document.getElementById(id);
+    const symbolEl = $("symbolSelect");
+    const modeEl = $("modeSelect");
+    const speedEl = $("speedSlider");
+    const speedValEl = $("speedVal");
+    const toggleBtn = $("toggleBtn");
+    const killBtn = $("killBtn");
+
+    speedEl.addEventListener("input", () => {
+      speedValEl.textContent = `${speedEl.value}/s`;
+      if (running) { stopStream(); startStream(); }
+    });
+    symbolEl.addEventListener("change", () => { if (running) { stopStream(); startStream(); } });
+    modeEl.addEventListener("change", () => { if (running) { stopStream(); startStream(); } });
+
+    toggleBtn.addEventListener("click", () => {
+      if (running) stopStream();
+      else startStream();
+    });
+
+    killBtn.addEventListener("click", async () => {
+      const action = killTripped ? "reset" : "trip";
+      const sym = symbolEl.value;
+      const resp = await fetch("/api/kill-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, symbol: sym }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        const st = data.states[sym];
+        updateKillUi(st && st.kill_switch_tripped);
+      }
+    });
+
+    function updateKillUi(tripped) {
+      killTripped = Boolean(tripped);
+      killBtn.textContent = killTripped ? "RESET KILL SWITCH" : "TRIP KILL SWITCH";
+      killBtn.classList.toggle("tripped", killTripped);
+      $("kpiKillState").textContent = `KillSwitch: ${killTripped ? "TRIPPED" : "ARMED"}`;
+      $("kpiKillState").className = `kpi-sub ${killTripped ? "neg" : ""}`;
+    }
+
+    function startStream() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const url = `${proto}://${location.host}/ws/live?symbol=${symbolEl.value}&mode=${modeEl.value}&speed=${speedEl.value}`;
+      history.length = 0;
+      ws = new WebSocket(url);
+      running = true;
+      toggleBtn.textContent = "Pause Stream";
+      $("connStatus").textContent = `Streaming ${symbolEl.value} (${modeEl.value} @ ${speedEl.value}/s)`;
+
+      ws.onmessage = (evt) => {
+        const frame = JSON.parse(evt.data);
+        if (frame.error) { $("connStatus").textContent = frame.error; return; }
+        history.push(frame);
+        if (history.length > MAX_POINTS) history.shift();
+        updateDashboard(frame);
+      };
+      ws.onclose = () => {
+        running = false;
+        toggleBtn.textContent = "Start Stream";
+        $("connStatus").textContent = "Disconnected";
+      };
+    }
+
+    function stopStream() {
+      if (ws) { ws.close(); ws = null; }
+      running = false;
+      toggleBtn.textContent = "Start Stream";
+    }
+
+    function updateDashboard(f) {
+      const net = f.attribution.net_pnl;
+      $("kpiNetPnl").textContent = `${net >= 0 ? "+" : "-"}$${Math.abs(net).toFixed(2)}`;
+      $("kpiNetPnl").className = `kpi-val ${net >= 0 ? "pos" : "neg"}`;
+      $("kpiTs").textContent = f.timestamp.slice(0, 19).replace("T", " ");
+
+      $("kpiInv").textContent = `$${f.inventory_usd.toFixed(0)}`;
+      $("kpiInvPct").textContent = `${f.inventory_pct.toFixed(1)}% of max`;
+
+      $("kpiAlpha").textContent = `${f.mu_bps >= 0 ? "+" : ""}${f.mu_bps.toFixed(2)} / ${f.sigma_bps.toFixed(2)} bps`;
+      $("kpiOrders").textContent = f.open_orders_count;
+      const bStr = f.bid_quote !== null ? f.bid_quote.toFixed(2) : "PULLED";
+      const aStr = f.ask_quote !== null ? f.ask_quote.toFixed(2) : "PULLED";
+      $("kpiQuotes").textContent = `Bid: ${bStr} | Ask: ${aStr}`;
+
+      $("kpiDrift").textContent = f.drift_status;
+      $("kpiDrift").className = `kpi-val ${f.drift_status === "OK" ? "pos" : (f.drift_status === "DRIFT_WARNING" ? "warn" : "neg")}`;
+      $("kpiPsi").textContent = `PSI: ${f.psi_score.toFixed(4)}`;
+
+      $("kpiSnr").textContent = f.snr.toFixed(3);
+      updateKillUi(f.kill_switch_tripped);
+
+      drawPriceChart();
+      drawAttributionChart(f.attribution);
+    }
+
+    function drawPriceChart() {
+      const canvas = $("priceCanvas");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width = canvas.clientWidth * devicePixelRatio;
+      const h = canvas.height = canvas.clientHeight * devicePixelRatio;
+      ctx.clearRect(0, 0, w, h);
+      if (history.length < 2) return;
+
+      const vals = [];
+      for (const p of history) {
+        vals.push(p.mid_price);
+        if (p.bid_quote !== null) vals.push(p.bid_quote);
+        if (p.ask_quote !== null) vals.push(p.ask_quote);
+      }
+      const minV = Math.min(...vals);
+      const maxV = Math.max(...vals);
+      const span = Math.max(maxV - minV, 1e-6);
+      const pad = 20 * devicePixelRatio;
+
+      const xOf = (i) => pad + (i / (MAX_POINTS - 1)) * (w - 2 * pad);
+      const yOf = (v) => h - pad - ((v - minV) / span) * (h - 2 * pad);
+
+      // Grid
+      ctx.strokeStyle = "#1f2937";
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 4; g++) {
+        const y = pad + (g / 4) * (h - 2 * pad);
+        ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w - pad, y); ctx.stroke();
+      }
+
+      const drawSeries = (key, color, width) => {
+        ctx.strokeStyle = color;
+        ctx.lineWidth = width * devicePixelRatio;
+        ctx.beginPath();
+        let active = false;
+        history.forEach((pt, idx) => {
+          const val = pt[key];
+          if (val === null || val === undefined) { active = false; return; }
+          const x = xOf(idx), y = yOf(val);
+          if (!active) { ctx.moveTo(x, y); active = true; }
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      };
+
+      drawSeries("bid_quote", "#10b981", 1.5);
+      drawSeries("ask_quote", "#ef4444", 1.5);
+      drawSeries("mid_price", "#3b82f6", 2.2);
+    }
+
+    function drawAttributionChart(attr) {
+      $("attrNetBadge").textContent = `Net: ${attr.net_pnl >= 0 ? "+" : "-"}$${Math.abs(attr.net_pnl).toFixed(2)}`;
+      const canvas = $("attrCanvas");
+      const ctx = canvas.getContext("2d");
+      const w = canvas.width = canvas.clientWidth * devicePixelRatio;
+      const h = canvas.height = canvas.clientHeight * devicePixelRatio;
+      ctx.clearRect(0, 0, w, h);
+
+      const items = [
+        { label: "Spread", val: attr.spread_capture, color: "#10b981" },
+        { label: "DirAlpha", val: attr.directional_alpha, color: "#3b82f6" },
+        { label: "AdvSel", val: attr.adverse_selection, color: "#ef4444" },
+        { label: "Fees/Reb", val: -attr.fees, color: "#8b5cf6" },
+      ];
+      const maxAbs = Math.max(10, ...items.map((d) => Math.abs(d.val)));
+      const midY = h / 2;
+      const padX = 28 * devicePixelRatio;
+      const barW = (w - 2 * padX) / items.length * 0.6;
+      const step = (w - 2 * padX) / items.length;
+
+      ctx.strokeStyle = "#374151";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(padX, midY); ctx.lineTo(w - padX, midY); ctx.stroke();
+
+      ctx.font = `${11 * devicePixelRatio}px monospace`;
+      ctx.textAlign = "center";
+
+      items.forEach((d, idx) => {
+        const cx = padX + step * (idx + 0.5);
+        const barH = (Math.abs(d.val) / maxAbs) * (h * 0.36);
+        const y = d.val >= 0 ? midY - barH : midY;
+        ctx.fillStyle = d.color;
+        ctx.fillRect(cx - barW / 2, y, barW, Math.max(2, barH));
+
+        ctx.fillStyle = "#e5e7eb";
+        ctx.fillText(d.label, cx, h - 10 * devicePixelRatio);
+        ctx.fillText(`${d.val >= 0 ? "+" : ""}${d.val.toFixed(1)}`, cx, d.val >= 0 ? y - 6 : y + barH + 14);
+      });
+    }
+
+    (async function loadOfflineSummary() {
+      try {
+        const resp = await fetch("/api/metrics");
+        if (!resp.ok) return;
+        const m = await resp.json();
+        const inst = m.execution?.fee_tiers?.institutional_maker?.portfolio_totals;
+        const ens30 = m.ensemble?.metrics?.OVERALL?.["30s"];
+        const ens120 = m.ensemble?.metrics?.OVERALL?.["120s"];
+        if (inst && ens30 && ens120) {
+          $("offlineSummary").textContent =
+            `30-Day Out-of-Sample Benchmarks — Meta-Ensemble IC: 30s=${ens30.spearman_ic.toFixed(4)} | 120s=${ens120.spearman_ic.toFixed(4)} • ` +
+            `Institutional Maker (-0.5 bps) Portfolio: Net PnL=+$${inst.net_pnl_usd.toFixed(2)} | ` +
+            `Spread=+$${inst.spread_capture_usd.toFixed(2)} | DirAlpha=+$${inst.directional_alpha_usd.toFixed(2)} | ` +
+            `AdvSel=-$${Math.abs(inst.adverse_selection_usd).toFixed(2)} | Rebates=+$${Math.abs(inst.fees_usd).toFixed(2)} | Fills=${inst.num_fills}`;
+        }
+      } catch (e) {
+        $("offlineSummary").textContent = "Offline metrics unavailable.";
+      }
+    })();
+  </script>
+</body>
+</html>

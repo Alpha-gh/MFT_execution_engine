@@ -1,0 +1,17 @@
+services:
+  mft-engine:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: mft-alpha-execution-engine
+    ports:
+      - "8000:8000"
+    environment:
+      - BINANCE_FUTURES_BASE_URL=${BINANCE_FUTURES_BASE_URL:-https://demo-fapi.binance.com}
+      - BINANCE_TESTNET_API_KEY=${BINANCE_TESTNET_API_KEY:-}
+      - BINANCE_TESTNET_SECRET=${BINANCE_TESTNET_SECRET:-}
+    volumes:
+      - ./checkpoints:/app/checkpoints:ro
+      - ./data/features:/app/data/features:ro
+      - ./results:/app/results
+    restart: unless-stopped
