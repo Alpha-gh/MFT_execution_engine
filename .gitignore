@@ -3,6 +3,10 @@ data/
 checkpoints/
 artifacts/
 
+# Secrets & Environment
+.env
+.env.*
+
 # Virtual Environments
 .venv/
 env*/
