@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>MFT Alpha & Stochastic Execution Terminal</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⚡</text></svg>">
   <style>
     :root {
       --bg: #0b0f17;
@@ -58,6 +59,28 @@
     button.kill-btn { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 700; }
     button.kill-btn.tripped { background: var(--green); border-color: var(--green); color: #052e16; }
     .speed-wrap { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
+    .live-badge {
+      display: none;
+      background: #064e3b;
+      color: #6ee7b7;
+      border: 1px solid var(--green);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .warning-banner {
+      display: none;
+      background: #451a03;
+      border: 1px solid var(--amber);
+      color: #fde68a;
+      border-radius: 8px;
+      padding: 10px 14px;
+      margin-bottom: 14px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
 
     .kpi-grid {
       display: grid;
@@ -128,15 +151,18 @@
         <option value="replay" selected>Out-of-Sample Replay</option>
         <option value="live">Live Market Paper</option>
       </select>
-      <div class="speed-wrap">
+      <div id="speedWrap" class="speed-wrap">
         <span>Speed:</span>
         <input id="speedSlider" type="range" min="1" max="50" value="15" />
         <span id="speedVal">15/s</span>
       </div>
+      <span id="liveBadge" class="live-badge">LIVE 1 Hz</span>
       <button id="toggleBtn" class="primary">Start Stream</button>
       <button id="killBtn" class="kill-btn">TRIP KILL SWITCH</button>
     </div>
   </div>
+
+  <div id="liveWarningBanner" class="warning-banner"></div>
 
   <div class="kpi-grid">
     <div class="kpi-card">
@@ -216,7 +242,19 @@
       if (running) { stopStream(); startStream(); }
     });
     symbolEl.addEventListener("change", () => { if (running) { stopStream(); startStream(); } });
-    modeEl.addEventListener("change", () => { if (running) { stopStream(); startStream(); } });
+    modeEl.addEventListener("change", () => {
+      syncModeControls();
+      if (running) { stopStream(); startStream(); }
+    });
+
+    function syncModeControls() {
+      const isLive = modeEl.value === "live";
+      $("speedWrap").style.display = isLive ? "none" : "flex";
+      speedEl.disabled = isLive;
+      $("liveBadge").style.display = isLive ? "inline-block" : "none";
+      if (!isLive) $("liveWarningBanner").style.display = "none";
+    }
+    syncModeControls();
 
     toggleBtn.addEventListener("click", () => {
       if (running) stopStream();
@@ -248,16 +286,31 @@
 
     function startStream() {
       const proto = location.protocol === "https:" ? "wss" : "ws";
-      const url = `${proto}://${location.host}/ws/live?symbol=${symbolEl.value}&mode=${modeEl.value}&speed=${speedEl.value}`;
+      const isLive = modeEl.value === "live";
+      const speedParam = isLive ? 1 : speedEl.value;
+      const url = `${proto}://${location.host}/ws/live?symbol=${symbolEl.value}&mode=${modeEl.value}&speed=${speedParam}`;
       history.length = 0;
+      $("liveWarningBanner").style.display = "none";
       ws = new WebSocket(url);
       running = true;
       toggleBtn.textContent = "Pause Stream";
-      $("connStatus").textContent = `Streaming ${symbolEl.value} (${modeEl.value} @ ${speedEl.value}/s)`;
+      $("connStatus").textContent = isLive
+        ? `Connecting ${symbolEl.value} (LIVE 1 Hz)...`
+        : `Streaming ${symbolEl.value} (replay @ ${speedEl.value}/s)`;
 
       ws.onmessage = (evt) => {
         const frame = JSON.parse(evt.data);
         if (frame.error) { $("connStatus").textContent = frame.error; return; }
+        if (frame.warning) {
+          $("liveWarningBanner").textContent = `⚠ ${frame.warning}`;
+          $("liveWarningBanner").style.display = "block";
+          $("connStatus").textContent = `Disconnected from live exchanges (${symbolEl.value}) • Retrying...`;
+          return;
+        }
+        $("liveWarningBanner").style.display = "none";
+        if (frame.mode === "live" && frame.exchange) {
+          $("connStatus").textContent = `Streaming ${symbolEl.value} (LIVE 1 Hz • ${frame.exchange})`;
+        }
         history.push(frame);
         if (history.length > MAX_POINTS) history.shift();
         updateDashboard(frame);

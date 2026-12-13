@@ -6,6 +6,7 @@ import asyncio
 
 from fastapi.testclient import TestClient
 
+import src.serving.app as serving_app
 from src.oms.exchange_adapter import BinanceTestnetAdapter
 from src.serving.app import app
 
@@ -26,10 +27,15 @@ def test_binance_base_url_env_override(monkeypatch) -> None:
 def test_fastapi_endpoints_and_websocket_stream() -> None:
     """Verify GET /, GET /api/metrics, POST /api/kill-switch, and WS /ws/live."""
     with TestClient(app) as client:
-        # 1. GET /
+        # 1. GET / and GET /favicon.ico
         r_home = client.get("/")
         assert r_home.status_code == 200
         assert "MFT Alpha" in r_home.text
+        assert "data:image/svg+xml" in r_home.text
+        assert "LIVE 1 Hz" in r_home.text
+
+        r_fav = client.get("/favicon.ico")
+        assert r_fav.status_code == 204
 
         # 2. GET /api/metrics
         r_metrics = client.get("/api/metrics")
@@ -74,3 +80,42 @@ def test_fastapi_endpoints_and_websocket_stream() -> None:
                 "fees",
             } <= set(frame["attribution"].keys())
             assert frame["kill_switch_tripped"] is False
+
+
+def test_websocket_live_mode_real_ticks_and_unreachable_warning(monkeypatch) -> None:
+    """Verify mode=live emits real-time frames & warnings without falling back to replay."""
+
+    async def _fake_stream(symbol: str, emit_interval_sec: float = 1.0):
+        yield {
+            "type": "tick",
+            "mid_price": 95123.5,
+            "high": 95130.0,
+            "low": 95115.0,
+            "volume": 2.5,
+            "buy_vol": 1.5,
+            "sell_vol": 1.0,
+            "trade_count": 4,
+            "best_bid_qty": 3.0,
+            "best_ask_qty": 2.0,
+            "exchange": "Binance Futures",
+        }
+        yield {
+            "type": "warning",
+            "warning": f"External exchange WebSockets unreachable for {symbol}. Retrying...",
+        }
+
+    monkeypatch.setattr(serving_app, "stream_live_snapshots", _fake_stream)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live?symbol=BTCUSDT&mode=live") as ws:
+            tick_frame = ws.receive_json()
+            assert tick_frame["mode"] == "live"
+            assert tick_frame["symbol"] == "BTCUSDT"
+            assert tick_frame["mid_price"] == 95123.5
+            assert tick_frame["exchange"] == "Binance Futures"
+            assert "attribution" in tick_frame
+
+            warn_frame = ws.receive_json()
+            assert warn_frame["type"] == "warning"
+            assert "unreachable" in warn_frame["warning"].lower()
+

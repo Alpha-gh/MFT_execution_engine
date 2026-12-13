@@ -5,21 +5,26 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
+from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import polars as pl
 import torch
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from sklearn.linear_model import Ridge
 
 from src.execution.avellaneda_stoikov import AvellanedaStoikovController
 from src.models.baselines import HORIZON_NAMES, fit_predict_baselines
 from src.models.dataset import DEFAULT_SYMBOLS, build_purged_splits, detect_feature_columns
+from src.models.distributional_transformer import sigma_from_log_var
 from src.models.ensemble import ENSEMBLE_COMPONENTS
 from src.models.train import load_transformer_from_checkpoint, predict_dataset
 from src.oms.exchange_adapter import LivePaperAdapter
@@ -30,6 +35,7 @@ from src.oms.order_manager import (
     TokenBucketRateLimiter,
 )
 from src.oms.risk_guard import DriftStatus, FeatureDriftMonitor, RiskGuard
+from src.serving.live_feed import stream_live_snapshots
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +59,7 @@ class SymbolRuntime:
     risk_guard: RiskGuard
     drift_monitor: FeatureDriftMonitor
     adapter: LivePaperAdapter
+    feature_cols: list[str]
     timestamps: list[str]
     high: np.ndarray
     low: np.ndarray
@@ -64,6 +71,100 @@ class SymbolRuntime:
     features: np.ndarray
 
 
+class LiveFeatureEstimator:
+    """Incremental rolling feature builder for genuine real-time ticks."""
+
+    def __init__(self, seed_features: np.ndarray, feature_cols: list[str]) -> None:
+        self.feature_cols = feature_cols
+        self.col_idx = {name: i for i, name in enumerate(feature_cols)}
+        self.n_features = len(feature_cols)
+        # Seed rolling normalized feature window purely for 72-step sequence/PSI warm start
+        self.norm_buf: deque[np.ndarray] = deque(maxlen=4320)
+        for row in seed_features[-4320:]:
+            self.norm_buf.append(row.astype(np.float64, copy=False))
+
+        self.closes: deque[float] = deque(maxlen=150)
+        self.highs: deque[float] = deque(maxlen=150)
+        self.lows: deque[float] = deque(maxlen=150)
+        self.deltas: deque[float] = deque(maxlen=30)
+        self.raw_window: deque[np.ndarray] = deque(maxlen=720)
+
+    def update(self, snap: dict[str, Any]) -> np.ndarray:
+        """Compute stationary features from live tick snapshot and Z-score causally."""
+        mid = float(snap["mid_price"])
+        hi = float(snap["high"])
+        lo = float(snap["low"])
+        buy_v = float(snap["buy_vol"])
+        sell_v = float(snap["sell_vol"])
+        t_cnt = float(snap["trade_count"])
+        b_qty = float(snap["best_bid_qty"])
+        a_qty = float(snap["best_ask_qty"])
+
+        self.closes.append(mid)
+        self.highs.append(max(hi, mid))
+        self.lows.append(min(lo, mid))
+        self.deltas.append(buy_v - sell_v)
+
+        raw = np.zeros(self.n_features, dtype=np.float64)
+        c_arr = np.asarray(self.closes, dtype=np.float64)
+
+        def _ret(k: int) -> float:
+            if len(c_arr) > k and c_arr[-k - 1] > 0.0:
+                return math.log(c_arr[-1] / c_arr[-k - 1])
+            return 0.0
+
+        def _set(name: str, val: float) -> None:
+            idx = self.col_idx.get(name)
+            if idx is not None:
+                raw[idx] = val
+
+        _set("log_ret_1", _ret(1))
+        _set("log_ret_6", _ret(6))
+        _set("log_ret_24", _ret(24))
+        _set("log_ret_120", _ret(120))
+        _set("tfi", (buy_v - sell_v) / (buy_v + sell_v + 1e-8))
+        _set("cvd_1", buy_v - sell_v)
+        _set("cvd_6", float(sum(list(self.deltas)[-6:])))
+        _set("cvd_24", float(sum(list(self.deltas)[-24:])))
+
+        if len(c_arr) >= 2:
+            r1 = np.diff(np.log(np.maximum(c_arr, 1e-8)))
+            _set("rv_6", float(np.std(r1[-6:])) if len(r1) >= 6 else float(np.std(r1)))
+            _set("rv_24", float(np.std(r1[-24:])) if len(r1) >= 24 else float(np.std(r1)))
+            _set("rv_120", float(np.std(r1[-120:])) if len(r1) >= 2 else 0.0)
+
+        h_arr = np.asarray(self.highs, dtype=np.float64)
+        l_arr = np.asarray(self.lows, dtype=np.float64)
+        hl_sq = np.log(np.maximum(h_arr / np.maximum(l_arr, 1e-8), 1.0)) ** 2
+        four_ln2 = 4.0 * math.log(2.0)
+        _set("parkinson_6", math.sqrt(max(0.0, float(np.mean(hl_sq[-6:])) / four_ln2)))
+        _set("parkinson_24", math.sqrt(max(0.0, float(np.mean(hl_sq[-24:])) / four_ln2)))
+        _set("parkinson_120", math.sqrt(max(0.0, float(np.mean(hl_sq[-120:])) / four_ln2)))
+
+        _set("log_trade_intensity", math.log1p(t_cnt))
+        d_imb = (b_qty - a_qty) / (b_qty + a_qty + 1e-8)
+        _set("depth_imb_1pct", d_imb)
+        _set("depth_imb_2pct", d_imb)
+        _set("toptrader_ls_ratio", 1.0)
+
+        # Causal Z-score against prior live observations (before appending current raw)
+        if len(self.raw_window) >= 10:
+            hist = np.asarray(self.raw_window, dtype=np.float64)
+            mu = np.mean(hist, axis=0)
+            sd = np.std(hist, axis=0)
+            z = np.clip((raw - mu) / (sd + 1e-8), -10.0, 10.0)
+        else:
+            z = np.clip(raw, -10.0, 10.0)
+
+        self.raw_window.append(raw)
+        self.norm_buf.append(z)
+        return z
+
+    def get_seq_and_drift_window(self) -> tuple[np.ndarray, np.ndarray]:
+        arr = np.asarray(self.norm_buf, dtype=np.float64)
+        return arr[-72:], arr[-4320:]
+
+
 def _load_json_if_exists(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -71,7 +172,7 @@ def _load_json_if_exists(path: Path) -> dict[str, Any]:
         return json.load(f)
 
 
-def _build_symbol_runtimes() -> dict[str, SymbolRuntime]:
+def _build_symbol_runtimes(app: FastAPI) -> dict[str, SymbolRuntime]:
     """Load models, calibrated controllers, and Test split replay buffers."""
     runtimes: dict[str, SymbolRuntime] = {}
     exec_attr = _load_json_if_exists(RESULTS_DIR / "execution_attribution.json")
@@ -83,12 +184,16 @@ def _build_symbol_runtimes() -> dict[str, SymbolRuntime]:
             np.array([ens_data["weights"][h][k] for k in ENSEMBLE_COMPONENTS], dtype=np.float64)
             for h in HORIZON_NAMES
         ]
+    app.state.ensemble_weights = weights
 
     available_symbols = [
         sym for sym in DEFAULT_SYMBOLS if (DATA_FEATURES_DIR / f"{sym}_mft.parquet").exists()
     ]
     if not available_symbols or not CHECKPOINT_PATH.exists():
         logger.warning("Feature parquets or checkpoint missing; starting with empty runtimes.")
+        app.state.model = None
+        app.state.ridge_120s = None
+        app.state.device = torch.device("cpu")
         return runtimes
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -98,6 +203,15 @@ def _build_symbol_runtimes() -> dict[str, SymbolRuntime]:
     splits = build_purged_splits(symbols=available_symbols, features_dir=DATA_FEATURES_DIR)
     baseline_preds = fit_predict_baselines(splits)
     model, _ = load_transformer_from_checkpoint(CHECKPOINT_PATH, device=device)
+
+    # Fit lightweight Ridge 120s model for real-time live inference
+    x_tr, y_tr = splits.train_dataset.get_tabular_xy()
+    ridge_120s = Ridge(alpha=10.0)
+    ridge_120s.fit(x_tr, y_tr[:, 1])
+
+    app.state.model = model
+    app.state.ridge_120s = ridge_120s
+    app.state.device = device
 
     for sym in available_symbols:
         cal = exec_attr.get("calibrated_params", {}).get(sym, {})
@@ -145,6 +259,7 @@ def _build_symbol_runtimes() -> dict[str, SymbolRuntime]:
             ),
             drift_monitor=FeatureDriftMonitor.from_parquet(parquet_path),
             adapter=LivePaperAdapter(rate_limiter=rate_limiter, maker_fee_bps=-0.5),
+            feature_cols=feat_cols,
             timestamps=[str(ts) for ts in test_df["timestamp"].to_list()],
             high=test_df["high"].to_numpy().astype(np.float64),
             low=test_df["low"].to_numpy().astype(np.float64),
@@ -168,7 +283,7 @@ def _build_symbol_runtimes() -> dict[str, SymbolRuntime]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup/shutdown lifecycle loading models, configs, OMS, and RiskGuard."""
-    app.state.runtimes = await asyncio.to_thread(_build_symbol_runtimes)
+    app.state.runtimes = await asyncio.to_thread(_build_symbol_runtimes, app)
     yield
     for rt in getattr(app.state, "runtimes", {}).values():
         await rt.adapter.close()
@@ -187,6 +302,12 @@ async def serve_dashboard() -> FileResponse:
     if not INDEX_HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="Dashboard index.html not found.")
     return FileResponse(INDEX_HTML_PATH)
+
+
+@app.get("/favicon.ico")
+async def favicon() -> Response:
+    """Return 204 No Content to suppress /favicon.ico 404 logs."""
+    return Response(status_code=204)
 
 
 @app.get("/api/metrics")
@@ -234,6 +355,157 @@ async def control_kill_switch(req: KillSwitchRequest) -> dict[str, Any]:
     return {"action": req.action, "symbol": sym, "states": results}
 
 
+@dataclass
+class _SessionAccounting:
+    spread_capture: float = 0.0
+    fees_total: float = 0.0
+    adverse_selection: float = 0.0
+    pending_adv_fills: list[tuple[int, float, float]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.pending_adv_fills is None:
+            self.pending_adv_fills = []
+
+
+async def _step_oms_and_telemetry(
+    step_idx: int,
+    timestamp_str: str,
+    sym: str,
+    mode: str,
+    mid: float,
+    hi: float,
+    lo: float,
+    vol: float,
+    mu_bps: float,
+    sigma_30: float,
+    sigma_bps: float,
+    drift_window: np.ndarray,
+    rt: SymbolRuntime,
+    om: OrderManager,
+    adapter: LivePaperAdapter,
+    guard: RiskGuard,
+    acct: _SessionAccounting,
+    exchange_name: str | None = None,
+) -> dict[str, Any]:
+    """Execute one OMS / RiskGuard / Avellaneda-Stoikov / Attribution cycle."""
+    tick_fills = await adapter.on_market_tick(sym, hi, lo, mid, vol)
+    for fill in tick_fills:
+        _, applied = om.apply_fill(
+            client_order_id=fill["client_order_id"],
+            fill_qty=fill["qty"],
+            fill_price=fill["price"],
+            trade_id=fill["trade_id"],
+            fee_usd=fill["fee_usd"],
+        )
+        if applied:
+            side_sign = 1.0 if fill["side"] == "BUY" else -1.0
+            fill_qty = float(fill["qty"])
+            fill_price = float(fill["price"])
+            acct.fees_total += float(fill["fee_usd"])
+            acct.spread_capture += fill_qty * (
+                (mid - fill_price) if side_sign > 0 else (fill_price - mid)
+            )
+            acct.pending_adv_fills.append((step_idx, side_sign * fill_qty, mid))
+
+    still_pending: list[tuple[int, float, float]] = []
+    for f_bar, s_qty, f_mid in acct.pending_adv_fills:
+        if step_idx - f_bar >= 6:
+            drift_30s = s_qty * (mid - f_mid)
+            if drift_30s < 0.0:
+                acct.adverse_selection += drift_30s
+        else:
+            still_pending.append((f_bar, s_qty, f_mid))
+    acct.pending_adv_fills = still_pending
+
+    pos = om.get_position(sym)
+    pos.update_mark(mid)
+    net_pnl = om.total_equity_pnl()
+    guard.record_heartbeat()
+    guard.update_equity(net_pnl)
+
+    drift_rep = rt.drift_monitor.evaluate(drift_window)
+    inv_usd = pos.qty * mid
+    inv_pct = (inv_usd / rt.controller.max_inventory_usd) * 100.0
+    norm_q = max(-1.0, min(1.0, inv_usd / rt.controller.max_inventory_usd))
+
+    bid_q: float | None = None
+    ask_q: float | None = None
+    snr = abs(mu_bps) / max(sigma_bps, 1e-8)
+
+    for order in om.get_open_orders(sym):
+        try:
+            if order.state != OrderState.PENDING_CANCEL:
+                om.transition_order(order.client_order_id, OrderState.PENDING_CANCEL)
+            await adapter.cancel_order(order.client_order_id, sym)
+            om.transition_order(order.client_order_id, OrderState.CANCELED)
+        except InvalidOrderTransitionError:
+            pass
+
+    if not guard.kill_switch.tripped and drift_rep.status != DriftStatus.DRIFT_HALT:
+        quote = rt.controller.quote(
+            mid_price=mid,
+            mu_bps=mu_bps,
+            sigma_bps=sigma_bps,
+            norm_inventory=norm_q,
+            sigma_30s_bps=sigma_30,
+        )
+        bid_q, ask_q = quote.bid_quote, quote.ask_quote
+        if drift_rep.spread_multiplier > 1.0:
+            widened_usd = mid * (quote.half_spread_bps * drift_rep.spread_multiplier * 1e-4)
+            if bid_q is not None:
+                bid_q = max(1e-8, quote.reservation_price - widened_usd)
+            if ask_q is not None:
+                ask_q = max(
+                    (bid_q or quote.reservation_price) + 1e-8,
+                    quote.reservation_price + widened_usd,
+                )
+
+        for side, q_price in (("BUY", bid_q), ("SELL", ask_q)):
+            if q_price is None:
+                continue
+            qty = rt.controller.clip_usd / q_price
+            allowed, _ = guard.validate_order(sym, side, q_price, qty, mid, pos.qty)
+            if not allowed:
+                if side == "BUY":
+                    bid_q = None
+                else:
+                    ask_q = None
+                continue
+            o = om.create_order(sym, side, q_price, qty)
+            ack = await adapter.place_limit_order(o.client_order_id, sym, side, q_price, qty)
+            om.transition_order(o.client_order_id, OrderState.OPEN, ack.get("exchange_order_id"))
+
+    directional_alpha = (net_pnl + acct.fees_total - acct.spread_capture) - acct.adverse_selection
+
+    frame = {
+        "timestamp": timestamp_str,
+        "symbol": sym,
+        "mode": mode,
+        "mid_price": mid,
+        "bid_quote": bid_q,
+        "ask_quote": ask_q,
+        "mu_bps": mu_bps,
+        "sigma_bps": sigma_bps,
+        "snr": snr,
+        "inventory_usd": inv_usd,
+        "inventory_pct": inv_pct,
+        "open_orders_count": len(om.get_open_orders(sym)),
+        "psi_score": drift_rep.mean_psi,
+        "drift_status": drift_rep.status.value,
+        "kill_switch_tripped": guard.kill_switch.tripped,
+        "attribution": {
+            "net_pnl": net_pnl,
+            "spread_capture": acct.spread_capture,
+            "directional_alpha": directional_alpha,
+            "adverse_selection": acct.adverse_selection,
+            "fees": acct.fees_total,
+        },
+    }
+    if exchange_name is not None:
+        frame["exchange"] = exchange_name
+    return frame
+
+
 @app.websocket("/ws/live")
 async def websocket_live(
     websocket: WebSocket,
@@ -241,7 +513,7 @@ async def websocket_live(
     mode: str = Query(default="replay"),
     speed: int = Query(default=10, ge=1, le=50),
 ) -> None:
-    """Stream live/replayed 5s telemetry, quotes, PSI drift, and PnL attribution."""
+    """Stream either real-time exchange live ticks (mode=live) or out-of-sample replay."""
     await websocket.accept()
     runtimes: dict[str, SymbolRuntime] = getattr(app.state, "runtimes", {})
     sym = symbol.upper()
@@ -251,153 +523,109 @@ async def websocket_live(
         return
 
     rt = runtimes[sym]
-    # Fresh per-session OMS/Adapter/RiskGuard state (preserving manual kill_switch if tripped)
     rate_limiter = TokenBucketRateLimiter(rate_per_sec=200.0, burst=400)
     om = OrderManager(rate_limiter=rate_limiter)
     adapter = LivePaperAdapter(rate_limiter=rate_limiter, maker_fee_bps=-0.5)
     guard = rt.risk_guard
     guard.record_heartbeat()
-
-    n_bars = len(rt.close)
-    psi_window = 4320
-    start_idx = max(0, n_bars - 2000) if mode == "live" else min(psi_window, max(0, n_bars - 500))
-
-    spread_capture = 0.0
-    fees_total = 0.0
-    adverse_selection = 0.0
-    pending_adv_fills: list[tuple[int, float, float]] = []  # (bar_idx, signed_qty, fill_mid)
-    sleep_sec = 1.0 / float(max(1, min(50, speed)))
+    acct = _SessionAccounting()
 
     try:
-        for t in range(start_idx, n_bars):
-            mid = float(rt.close[t])
-            hi = float(rt.high[t])
-            lo = float(rt.low[t])
-            vol = float(rt.volume[t])
-
-            # 1. Process incoming fills
-            tick_fills = await adapter.on_market_tick(sym, hi, lo, mid, vol)
-            for fill in tick_fills:
-                _, applied = om.apply_fill(
-                    client_order_id=fill["client_order_id"],
-                    fill_qty=fill["qty"],
-                    fill_price=fill["price"],
-                    trade_id=fill["trade_id"],
-                    fee_usd=fill["fee_usd"],
-                )
-                if applied:
-                    side_sign = 1.0 if fill["side"] == "BUY" else -1.0
-                    fill_qty = float(fill["qty"])
-                    fill_price = float(fill["price"])
-                    fees_total += float(fill["fee_usd"])
-                    spread_capture += fill_qty * (
-                        (mid - fill_price) if side_sign > 0 else (fill_price - mid)
-                    )
-                    pending_adv_fills.append((t, side_sign * fill_qty, mid))
-
-            # Settle 6-bar (30s) adverse selection on matured fills
-            still_pending = []
-            for f_bar, s_qty, f_mid in pending_adv_fills:
-                if t - f_bar >= 6:
-                    drift_30s = s_qty * (mid - f_mid)
-                    if drift_30s < 0.0:
-                        adverse_selection += drift_30s
-                else:
-                    still_pending.append((f_bar, s_qty, f_mid))
-            pending_adv_fills = still_pending
-
-            # 2. Mark-to-market & RiskGuard
-            pos = om.get_position(sym)
-            pos.update_mark(mid)
-            net_pnl = om.total_equity_pnl()
-            guard.record_heartbeat()
-            guard.update_equity(net_pnl)
-
-            # 3. PSI Drift Check
-            w_start = max(0, t - psi_window + 1)
-            drift_rep = rt.drift_monitor.evaluate(rt.features[w_start : t + 1])
-
-            mu_bps = float(rt.mu_120s[t])
-            sigma_bps = float(rt.sigma_120s[t])
-            sigma_30 = float(rt.sigma_30s[t])
-            inv_usd = pos.qty * mid
-            inv_pct = (inv_usd / rt.controller.max_inventory_usd) * 100.0
-            norm_q = max(-1.0, min(1.0, inv_usd / rt.controller.max_inventory_usd))
-
-            bid_q: float | None = None
-            ask_q: float | None = None
-            snr = abs(mu_bps) / max(sigma_bps, 1e-8)
-
-            # Cancel prior open quotes
-            for order in om.get_open_orders(sym):
-                try:
-                    if order.state != OrderState.PENDING_CANCEL:
-                        om.transition_order(order.client_order_id, OrderState.PENDING_CANCEL)
-                    await adapter.cancel_order(order.client_order_id, sym)
-                    om.transition_order(order.client_order_id, OrderState.CANCELED)
-                except InvalidOrderTransitionError:
-                    pass
-
-            if not guard.kill_switch.tripped and drift_rep.status != DriftStatus.DRIFT_HALT:
-                quote = rt.controller.quote(
-                    mid_price=mid,
-                    mu_bps=mu_bps,
-                    sigma_bps=sigma_bps,
-                    norm_inventory=norm_q,
-                    sigma_30s_bps=sigma_30,
-                )
-                bid_q, ask_q = quote.bid_quote, quote.ask_quote
-                if drift_rep.spread_multiplier > 1.0:
-                    widened_usd = mid * (quote.half_spread_bps * drift_rep.spread_multiplier * 1e-4)
-                    if bid_q is not None:
-                        bid_q = max(1e-8, quote.reservation_price - widened_usd)
-                    if ask_q is not None:
-                        ask_q = max((bid_q or quote.reservation_price) + 1e-8, quote.reservation_price + widened_usd)
-
-                for side, q_price in (("BUY", bid_q), ("SELL", ask_q)):
-                    if q_price is None:
-                        continue
-                    qty = rt.controller.clip_usd / q_price
-                    allowed, _ = guard.validate_order(sym, side, q_price, qty, mid, pos.qty)
-                    if not allowed:
-                        if side == "BUY":
-                            bid_q = None
-                        else:
-                            ask_q = None
-                        continue
-                    o = om.create_order(sym, side, q_price, qty)
-                    ack = await adapter.place_limit_order(o.client_order_id, sym, side, q_price, qty)
-                    om.transition_order(o.client_order_id, OrderState.OPEN, ack.get("exchange_order_id"))
-
-            directional_alpha = (net_pnl + fees_total - spread_capture) - adverse_selection
-
-            await websocket.send_json(
-                {
-                    "timestamp": rt.timestamps[t],
-                    "symbol": sym,
-                    "mode": mode,
-                    "mid_price": mid,
-                    "bid_quote": bid_q,
-                    "ask_quote": ask_q,
-                    "mu_bps": mu_bps,
-                    "sigma_bps": sigma_bps,
-                    "snr": snr,
-                    "inventory_usd": inv_usd,
-                    "inventory_pct": inv_pct,
-                    "open_orders_count": len(om.get_open_orders(sym)),
-                    "psi_score": drift_rep.mean_psi,
-                    "drift_status": drift_rep.status.value,
-                    "kill_switch_tripped": guard.kill_switch.tripped,
-                    "attribution": {
-                        "net_pnl": net_pnl,
-                        "spread_capture": spread_capture,
-                        "directional_alpha": directional_alpha,
-                        "adverse_selection": adverse_selection,
-                        "fees": fees_total,
-                    },
-                }
+        if mode == "live":
+            model = getattr(app.state, "model", None)
+            ridge_120s = getattr(app.state, "ridge_120s", None)
+            device = getattr(app.state, "device", torch.device("cpu"))
+            weights = getattr(
+                app.state,
+                "ensemble_weights",
+                [np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
             )
-            await asyncio.sleep(sleep_sec)
+            estimator = LiveFeatureEstimator(rt.features, rt.feature_cols)
+            step_idx = 0
+
+            async for event in stream_live_snapshots(sym, emit_interval_sec=1.0):
+                if event.get("type") == "warning":
+                    await websocket.send_json(
+                        {
+                            "type": "warning",
+                            "symbol": sym,
+                            "mode": "live",
+                            "warning": event["warning"],
+                        }
+                    )
+                    continue
+
+                estimator.update(event)
+                seq_win, drift_win = estimator.get_seq_and_drift_window()
+
+                if model is not None:
+                    x_seq = torch.from_numpy(seq_win.astype(np.float32)).unsqueeze(0).to(device)
+                    with torch.no_grad():
+                        out = model(x_seq)
+                        tf_mu_120 = float(out[0, 1, 0].float().cpu().item())
+                        tf_sig = sigma_from_log_var(out[0, :, 1]).float().cpu().numpy()
+                        sigma_30, sigma_120 = float(tf_sig[0]), float(tf_sig[1])
+                else:
+                    tf_mu_120, sigma_30, sigma_120 = 0.0, 6.0, 12.0
+
+                ridge_mu_120 = (
+                    float(ridge_120s.predict(seq_win[-1:].astype(np.float32))[0])
+                    if ridge_120s is not None
+                    else 0.0
+                )
+                mu_120 = float(weights[1][0] * ridge_mu_120 + weights[1][2] * tf_mu_120)
+
+                frame = await _step_oms_and_telemetry(
+                    step_idx=step_idx,
+                    timestamp_str=datetime.now(timezone.utc).isoformat(),
+                    sym=sym,
+                    mode="live",
+                    mid=float(event["mid_price"]),
+                    hi=float(event["high"]),
+                    lo=float(event["low"]),
+                    vol=float(event["volume"]),
+                    mu_bps=mu_120,
+                    sigma_30=sigma_30,
+                    sigma_bps=sigma_120,
+                    drift_window=drift_win,
+                    rt=rt,
+                    om=om,
+                    adapter=adapter,
+                    guard=guard,
+                    acct=acct,
+                    exchange_name=event.get("exchange"),
+                )
+                await websocket.send_json(frame)
+                step_idx += 1
+        else:
+            n_bars = len(rt.close)
+            psi_window = 4320
+            start_idx = min(psi_window, max(0, n_bars - 500))
+            sleep_sec = 1.0 / float(max(1, min(50, speed)))
+
+            for t in range(start_idx, n_bars):
+                w_start = max(0, t - psi_window + 1)
+                frame = await _step_oms_and_telemetry(
+                    step_idx=t,
+                    timestamp_str=rt.timestamps[t],
+                    sym=sym,
+                    mode="replay",
+                    mid=float(rt.close[t]),
+                    hi=float(rt.high[t]),
+                    lo=float(rt.low[t]),
+                    vol=float(rt.volume[t]),
+                    mu_bps=float(rt.mu_120s[t]),
+                    sigma_30=float(rt.sigma_30s[t]),
+                    sigma_bps=float(rt.sigma_120s[t]),
+                    drift_window=rt.features[w_start : t + 1],
+                    rt=rt,
+                    om=om,
+                    adapter=adapter,
+                    guard=guard,
+                    acct=acct,
+                )
+                await websocket.send_json(frame)
+                await asyncio.sleep(sleep_sec)
     except WebSocketDisconnect:
         logger.debug("WebSocket client disconnected (%s)", sym)
     finally:
