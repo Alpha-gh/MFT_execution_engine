@@ -1,0 +1,110 @@
+{
+  "weights": {
+    "30s": {
+      "ridge": 0.9999999999999998,
+      "lightgbm": 0.0,
+      "patch_transformer": 1.2490009027033009e-16
+    },
+    "120s": {
+      "ridge": 0.8249371446047286,
+      "lightgbm": 0.0,
+      "patch_transformer": 0.17506285539527128
+    }
+  },
+  "metrics": {
+    "BTCUSDT": {
+      "30s": {
+        "pearson_ic": 0.011203531549165952,
+        "spearman_ic": 0.015064887620301993,
+        "tail_dir_acc": 0.5103931679020303,
+        "rmse_bps": 6.9089450185394305,
+        "n_samples": 77380,
+        "n_tail": 24824
+      },
+      "120s": {
+        "pearson_ic": 0.015737430725466517,
+        "spearman_ic": 0.014907217766954547,
+        "tail_dir_acc": 0.5062583624670897,
+        "rmse_bps": 13.6251067102901,
+        "n_samples": 77380,
+        "n_tail": 46338
+      }
+    },
+    "ETHUSDT": {
+      "30s": {
+        "pearson_ic": 0.012580898724493951,
+        "spearman_ic": 0.016902754146844043,
+        "tail_dir_acc": 0.5070737475811653,
+        "rmse_bps": 6.785139541854497,
+        "n_samples": 77380,
+        "n_tail": 23255
+      },
+      "120s": {
+        "pearson_ic": 0.008123592349834768,
+        "spearman_ic": 0.0033020127432299064,
+        "tail_dir_acc": 0.5011394101876676,
+        "rmse_bps": 13.443721848832398,
+        "n_samples": 77380,
+        "n_tail": 44760
+      }
+    },
+    "SOLUSDT": {
+      "30s": {
+        "pearson_ic": 0.04974394621414489,
+        "spearman_ic": 0.06702020783328624,
+        "tail_dir_acc": 0.5387199674222886,
+        "rmse_bps": 7.192935246156086,
+        "n_samples": 77380,
+        "n_tail": 29468
+      },
+      "120s": {
+        "pearson_ic": 0.04351827516933117,
+        "spearman_ic": 0.03531057245359713,
+        "tail_dir_acc": 0.5145219336640404,
+        "rmse_bps": 14.10011846513492,
+        "n_samples": 77380,
+        "n_tail": 51405
+      }
+    },
+    "OVERALL": {
+      "30s": {
+        "pearson_ic": 0.02665877404078439,
+        "spearman_ic": 0.03465391277959333,
+        "tail_dir_acc": 0.5201619662914103,
+        "rmse_bps": 6.964432432654575,
+        "n_samples": 232140,
+        "n_tail": 77547
+      },
+      "120s": {
+        "pearson_ic": 0.0231798720522971,
+        "spearman_ic": 0.018021768264322762,
+        "tail_dir_acc": 0.5076314182859308,
+        "rmse_bps": 13.725772968475576,
+        "n_samples": 232140,
+        "n_tail": 142503
+      }
+    }
+  },
+  "snr_30s_summary": {
+    "snr_gt_0.00": {
+      "n_trades": 232140,
+      "mean_signed_return_bps": 0.15662909657984458
+    },
+    "snr_gt_0.25": {
+      "n_trades": 420,
+      "mean_signed_return_bps": 0.146582183179756
+    },
+    "snr_gt_0.50": {
+      "n_trades": 2,
+      "mean_signed_return_bps": -0.6265986114740372
+    },
+    "snr_gt_0.75": {
+      "n_trades": 0,
+      "mean_signed_return_bps": 0.0
+    },
+    "snr_gt_1.00": {
+      "n_trades": 0,
+      "mean_signed_return_bps": 0.0
+    }
+  }
+}
