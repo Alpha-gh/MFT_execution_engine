@@ -60,12 +60,14 @@
     button.kill-btn { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 700; }
     button.kill-btn.tripped { background: var(--green); border-color: var(--green); color: #052e16; }
     button.retrain-btn {
-      margin-top: 6px;
-      padding: 4px 9px;
-      font-size: 0.72rem;
+      display: inline-block;
+      width: 100%;
+      margin-top: 8px;
+      padding: 5px 10px;
+      font-size: 0.74rem;
       font-weight: 600;
-      background: #1e293b;
-      border-color: var(--border);
+      background: #1a2234;
+      border: 1px solid #475569;
       color: var(--text);
     }
     button.retrain-btn.alert {
@@ -73,6 +75,12 @@
       border-color: var(--amber);
       color: #fde68a;
       box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+    }
+    button.retrain-btn.halt {
+      background: #7f1d1d;
+      border-color: var(--red);
+      color: #fecaca;
+      box-shadow: 0 0 10px rgba(239, 68, 68, 0.55);
     }
     button.retrain-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .speed-wrap { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
@@ -595,7 +603,8 @@
       $("kpiDrift").textContent = f.drift_status;
       $("kpiDrift").className = `kpi-val ${f.drift_status === "OK" ? "pos" : (f.drift_status === "DRIFT_WARNING" ? "warn" : "neg")}`;
       $("kpiPsi").textContent = `PSI: ${f.psi_score.toFixed(4)}`;
-      retrainBtn.classList.toggle("alert", f.drift_status === "DRIFT_WARNING" || f.drift_status === "DRIFT_HALT");
+      retrainBtn.classList.toggle("alert", f.drift_status === "DRIFT_WARNING");
+      retrainBtn.classList.toggle("halt", f.drift_status === "DRIFT_HALT");
 
       $("kpiSnr").textContent = f.snr.toFixed(3);
       updateKillUi(f.kill_switch_tripped, f.max_drawdown_usd);

@@ -9,7 +9,7 @@ import math
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sklearn.linear_model import Ridge
 
+from src.data.features import build_feature_matrix
 from src.execution.avellaneda_stoikov import AvellanedaStoikovController
 from src.models.baselines import HORIZON_NAMES, fit_predict_baselines
 from src.models.dataset import DEFAULT_SYMBOLS, build_purged_splits, detect_feature_columns
@@ -29,14 +30,14 @@ from src.models.ensemble import ENSEMBLE_COMPONENTS
 from src.models.retrain import run_rolling_retrain
 from src.models.train import load_transformer_from_checkpoint, predict_dataset
 from src.oms.exchange_adapter import LivePaperAdapter
-from src.oms.live_recorder import LiveBarRecorder
+from src.oms.live_recorder import BAR_SCHEMA, LiveBarRecorder
 from src.oms.order_manager import (
     InvalidOrderTransitionError,
     OrderManager,
     OrderState,
     TokenBucketRateLimiter,
 )
-from src.oms.risk_guard import DriftStatus, FeatureDriftMonitor, RiskGuard
+from src.oms.risk_guard import DriftReport, DriftStatus, FeatureDriftMonitor, RiskGuard
 from src.serving.live_feed import stream_live_snapshots
 
 logger = logging.getLogger(__name__)
@@ -77,94 +78,70 @@ class SymbolRuntime:
     sigma_30s: np.ndarray
     sigma_120s: np.ndarray
     features: np.ndarray
+    raw_bars_tail: list[dict[str, Any]] | None = None
 
 
 class LiveFeatureEstimator:
-    """Incremental rolling feature builder for genuine real-time ticks."""
+    """5-second bar feature builder using exact ``build_feature_matrix`` Z-score logic."""
 
-    def __init__(self, seed_features: np.ndarray, feature_cols: list[str]) -> None:
+    def __init__(
+        self,
+        seed_features: np.ndarray,
+        feature_cols: list[str],
+        seed_raw_bars: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.feature_cols = feature_cols
-        self.col_idx = {name: i for i, name in enumerate(feature_cols)}
         self.n_features = len(feature_cols)
-        # Seed rolling normalized feature window purely for 72-step sequence/PSI warm start
         self.norm_buf: deque[np.ndarray] = deque(maxlen=4320)
         for row in seed_features[-4320:]:
             self.norm_buf.append(row.astype(np.float64, copy=False))
 
-        self.closes: deque[float] = deque(maxlen=150)
-        self.highs: deque[float] = deque(maxlen=150)
-        self.lows: deque[float] = deque(maxlen=150)
-        self.deltas: deque[float] = deque(maxlen=30)
-        self.raw_window: deque[np.ndarray] = deque(maxlen=720)
+        self.raw_bars: deque[dict[str, Any]] = deque(maxlen=845)
+        if seed_raw_bars:
+            for bar in seed_raw_bars[-845:]:
+                self.raw_bars.append(dict(bar))
+        self._rescaled = False
 
-    def update(self, snap: dict[str, Any]) -> np.ndarray:
-        """Compute stationary features from live tick snapshot and Z-score causally."""
-        mid = float(snap["mid_price"])
-        hi = float(snap["high"])
-        lo = float(snap["low"])
-        buy_v = float(snap["buy_vol"])
-        sell_v = float(snap["sell_vol"])
-        t_cnt = float(snap["trade_count"])
-        b_qty = float(snap["best_bid_qty"])
-        a_qty = float(snap["best_ask_qty"])
+    def append_5s_bar(self, bar_dict: dict[str, Any]) -> np.ndarray:
+        """Append a completed 5s bar and recompute normalized features causally."""
+        bar = dict(bar_dict)
+        if not self._rescaled and self.raw_bars:
+            last_hist_close = max(float(self.raw_bars[-1]["close"]), 1e-8)
+            scale = float(bar["close"]) / last_hist_close
+            base_ts = bar["timestamp"]
+            n_seed = len(self.raw_bars)
+            rescaled_seed: list[dict[str, Any]] = []
+            for idx, b in enumerate(self.raw_bars):
+                offset_sec = 5 * (n_seed - idx)
+                nb = dict(b)
+                nb["timestamp"] = base_ts - timedelta(seconds=offset_sec)
+                for pcol in ("open", "high", "low", "close", "vwap"):
+                    nb[pcol] = float(nb[pcol]) * scale
+                rescaled_seed.append(nb)
+            self.raw_bars.clear()
+            self.raw_bars.extend(rescaled_seed)
+            self._rescaled = True
 
-        self.closes.append(mid)
-        self.highs.append(max(hi, mid))
-        self.lows.append(min(lo, mid))
-        self.deltas.append(buy_v - sell_v)
+        # Carry forward last non-zero OI / LS / depth if live REST hasn't populated yet
+        if self.raw_bars:
+            prev = self.raw_bars[-1]
+            if float(bar.get("sum_open_interest_value", 0.0)) <= 0.0:
+                bar["sum_open_interest_value"] = float(prev.get("sum_open_interest_value", 0.0))
+            if float(bar.get("count_toptrader_long_short_ratio", 0.0)) <= 0.0:
+                bar["count_toptrader_long_short_ratio"] = float(
+                    prev.get("count_toptrader_long_short_ratio", 1.0)
+                )
 
-        raw = np.zeros(self.n_features, dtype=np.float64)
-        c_arr = np.asarray(self.closes, dtype=np.float64)
+        self.raw_bars.append(bar)
 
-        def _ret(k: int) -> float:
-            if len(c_arr) > k and c_arr[-k - 1] > 0.0:
-                return math.log(c_arr[-1] / c_arr[-k - 1])
-            return 0.0
-
-        def _set(name: str, val: float) -> None:
-            idx = self.col_idx.get(name)
-            if idx is not None:
-                raw[idx] = val
-
-        _set("log_ret_1", _ret(1))
-        _set("log_ret_6", _ret(6))
-        _set("log_ret_24", _ret(24))
-        _set("log_ret_120", _ret(120))
-        _set("tfi", (buy_v - sell_v) / (buy_v + sell_v + 1e-8))
-        _set("cvd_1", buy_v - sell_v)
-        _set("cvd_6", float(sum(list(self.deltas)[-6:])))
-        _set("cvd_24", float(sum(list(self.deltas)[-24:])))
-
-        if len(c_arr) >= 2:
-            r1 = np.diff(np.log(np.maximum(c_arr, 1e-8)))
-            _set("rv_6", float(np.std(r1[-6:])) if len(r1) >= 6 else float(np.std(r1)))
-            _set("rv_24", float(np.std(r1[-24:])) if len(r1) >= 24 else float(np.std(r1)))
-            _set("rv_120", float(np.std(r1[-120:])) if len(r1) >= 2 else 0.0)
-
-        h_arr = np.asarray(self.highs, dtype=np.float64)
-        l_arr = np.asarray(self.lows, dtype=np.float64)
-        hl_sq = np.log(np.maximum(h_arr / np.maximum(l_arr, 1e-8), 1.0)) ** 2
-        four_ln2 = 4.0 * math.log(2.0)
-        _set("parkinson_6", math.sqrt(max(0.0, float(np.mean(hl_sq[-6:])) / four_ln2)))
-        _set("parkinson_24", math.sqrt(max(0.0, float(np.mean(hl_sq[-24:])) / four_ln2)))
-        _set("parkinson_120", math.sqrt(max(0.0, float(np.mean(hl_sq[-120:])) / four_ln2)))
-
-        _set("log_trade_intensity", math.log1p(t_cnt))
-        d_imb = (b_qty - a_qty) / (b_qty + a_qty + 1e-8)
-        _set("depth_imb_1pct", d_imb)
-        _set("depth_imb_2pct", d_imb)
-        _set("toptrader_ls_ratio", 1.0)
-
-        # Causal Z-score against prior live observations (before appending current raw)
-        if len(self.raw_window) >= 10:
-            hist = np.asarray(self.raw_window, dtype=np.float64)
-            mu = np.mean(hist, axis=0)
-            sd = np.std(hist, axis=0)
-            z = np.clip((raw - mu) / (sd + 1e-8), -10.0, 10.0)
+        if len(self.raw_bars) >= 725:
+            bars_df = pl.DataFrame(list(self.raw_bars), schema=BAR_SCHEMA)
+            feat_df = build_feature_matrix(bars_df, btc_bars=bars_df, drop_warmup=False)
+            last_row = feat_df.tail(1).select(self.feature_cols).to_numpy()[0]
+            z = np.nan_to_num(last_row.astype(np.float64), nan=0.0, posinf=10.0, neginf=-10.0)
         else:
-            z = np.clip(raw, -10.0, 10.0)
+            z = self.norm_buf[-1].copy() if self.norm_buf else np.zeros(self.n_features, dtype=np.float64)
 
-        self.raw_window.append(raw)
         self.norm_buf.append(z)
         return z
 
@@ -289,6 +266,7 @@ def _build_symbol_runtimes(app: FastAPI) -> dict[str, SymbolRuntime]:
                 posinf=10.0,
                 neginf=-10.0,
             ),
+            raw_bars_tail=test_df.tail(845).select(list(BAR_SCHEMA.keys())).cast(BAR_SCHEMA).to_dicts(),
         )
         logger.info("Initialized runtime for %s (%d test bars)", sym, len(test_df))
 
@@ -329,7 +307,7 @@ async def serve_dashboard() -> FileResponse:
     """Serve the interactive dark-mode institutional trading terminal UI."""
     if not INDEX_HTML_PATH.exists():
         raise HTTPException(status_code=404, detail="Dashboard index.html not found.")
-    return FileResponse(INDEX_HTML_PATH)
+    return FileResponse(INDEX_HTML_PATH, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/favicon.ico")
@@ -546,6 +524,8 @@ async def _step_oms_and_telemetry(
     guard: RiskGuard,
     acct: _SessionAccounting,
     exchange_name: str | None = None,
+    precomputed_drift_rep: DriftReport | None = None,
+    max_half_spread_bps: float | None = None,
 ) -> dict[str, Any]:
     """Execute one OMS / RiskGuard / Avellaneda-Stoikov / Attribution cycle."""
     tick_fills = await adapter.on_market_tick(sym, hi, lo, mid, vol)
@@ -594,7 +574,11 @@ async def _step_oms_and_telemetry(
     guard.record_heartbeat()
     guard.update_equity(net_pnl)
 
-    drift_rep = rt.drift_monitor.evaluate(drift_window)
+    drift_rep = (
+        precomputed_drift_rep
+        if precomputed_drift_rep is not None
+        else rt.drift_monitor.evaluate(drift_window)
+    )
     inv_usd = pos.qty * mid
     inv_pct = (inv_usd / max(rt.controller.max_inventory_usd, 1e-8)) * 100.0
     norm_q = rt.controller.normalize_inventory(inv_usd)
@@ -619,6 +603,7 @@ async def _step_oms_and_telemetry(
             sigma_bps=sigma_bps,
             norm_inventory=norm_q,
             sigma_30s_bps=sigma_30,
+            max_half_spread_bps=max_half_spread_bps,
         )
         bid_q, ask_q = quote.bid_quote, quote.ask_quote
         if drift_rep.spread_multiplier > 1.0:
@@ -731,12 +716,45 @@ async def websocket_live(
     guard.record_heartbeat()
     acct = _SessionAccounting()
 
+    def _infer_live_alpha(seq_win: np.ndarray) -> tuple[float, float, float]:
+        model = getattr(app.state, "model", None)
+        ridge_120s = getattr(app.state, "ridge_120s", None)
+        device = getattr(app.state, "device", torch.device("cpu"))
+        weights = getattr(
+            app.state,
+            "ensemble_weights",
+            [np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
+        )
+        if model is not None:
+            x_seq = torch.from_numpy(seq_win.astype(np.float32)).unsqueeze(0).to(device)
+            with torch.no_grad():
+                out = model(x_seq)
+                tf_mu_120 = float(out[0, 1, 0].float().cpu().item())
+                tf_sig = sigma_from_log_var(out[0, :, 1]).float().cpu().numpy()
+                s30, s120 = float(tf_sig[0]), float(tf_sig[1])
+        else:
+            tf_mu_120, s30, s120 = 0.0, 6.0, 12.0
+        ridge_mu_120 = (
+            float(ridge_120s.predict(seq_win[-1:].astype(np.float32))[0])
+            if ridge_120s is not None
+            else 0.0
+        )
+        m120 = float(weights[1][0] * ridge_mu_120 + weights[1][2] * tf_mu_120)
+        return m120, s30, s120
+
     recorder: LiveBarRecorder | None = None
     try:
         if mode == "live":
             recorder = LiveBarRecorder(symbol=sym)
-            estimator = LiveFeatureEstimator(rt.features, rt.feature_cols)
+            estimator = LiveFeatureEstimator(
+                rt.features, rt.feature_cols, seed_raw_bars=rt.raw_bars_tail
+            )
             step_idx = 0
+
+            # Initialize 5s-calibrated model & PSI state before first 5s bar closes
+            seq_win, drift_win = estimator.get_seq_and_drift_window()
+            last_drift_rep = rt.drift_monitor.evaluate(drift_win)
+            last_mu_120, last_sigma_30, last_sigma_120 = _infer_live_alpha(seq_win)
 
             async for event in stream_live_snapshots(sym, emit_interval_sec=1.0):
                 if event.get("type") == "warning":
@@ -752,50 +770,29 @@ async def websocket_live(
 
                 mid_live = float(event["mid_price"])
                 await recorder.poll_rest_metrics(mid_live)
-                recorder.record_snapshot(event)
+                completed_bars = recorder.record_snapshot(event)
                 recorder.maybe_flush()
 
-                model = getattr(app.state, "model", None)
-                ridge_120s = getattr(app.state, "ridge_120s", None)
-                device = getattr(app.state, "device", torch.device("cpu"))
-                weights = getattr(
-                    app.state,
-                    "ensemble_weights",
-                    [np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
-                )
-
-                estimator.update(event)
-                seq_win, drift_win = estimator.get_seq_and_drift_window()
-
-                if model is not None:
-                    x_seq = torch.from_numpy(seq_win.astype(np.float32)).unsqueeze(0).to(device)
-                    with torch.no_grad():
-                        out = model(x_seq)
-                        tf_mu_120 = float(out[0, 1, 0].float().cpu().item())
-                        tf_sig = sigma_from_log_var(out[0, :, 1]).float().cpu().numpy()
-                        sigma_30, sigma_120 = float(tf_sig[0]), float(tf_sig[1])
-                else:
-                    tf_mu_120, sigma_30, sigma_120 = 0.0, 6.0, 12.0
-
-                ridge_mu_120 = (
-                    float(ridge_120s.predict(seq_win[-1:].astype(np.float32))[0])
-                    if ridge_120s is not None
-                    else 0.0
-                )
-                mu_120 = float(weights[1][0] * ridge_mu_120 + weights[1][2] * tf_mu_120)
+                # Only update rolling feature matrix, Alpha/Transformer, and PSI on completed 5s bars
+                if completed_bars:
+                    for bar in completed_bars:
+                        estimator.append_5s_bar(bar)
+                    seq_win, drift_win = estimator.get_seq_and_drift_window()
+                    last_drift_rep = rt.drift_monitor.evaluate(drift_win)
+                    last_mu_120, last_sigma_30, last_sigma_120 = _infer_live_alpha(seq_win)
 
                 frame = await _step_oms_and_telemetry(
                     step_idx=step_idx,
                     timestamp_str=datetime.now(timezone.utc).isoformat(),
                     sym=sym,
                     mode="live",
-                    mid=float(event["mid_price"]),
+                    mid=mid_live,
                     hi=float(event["high"]),
                     lo=float(event["low"]),
                     vol=float(event["volume"]),
-                    mu_bps=mu_120,
-                    sigma_30=sigma_30,
-                    sigma_bps=sigma_120,
+                    mu_bps=last_mu_120,
+                    sigma_30=last_sigma_30,
+                    sigma_bps=last_sigma_120,
                     drift_window=drift_win,
                     rt=rt,
                     om=om,
@@ -803,6 +800,8 @@ async def websocket_live(
                     guard=guard,
                     acct=acct,
                     exchange_name=event.get("exchange"),
+                    precomputed_drift_rep=last_drift_rep,
+                    max_half_spread_bps=15.0,
                 )
                 await websocket.send_json(frame)
                 step_idx += 1

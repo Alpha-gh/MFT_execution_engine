@@ -74,6 +74,7 @@ class AvellanedaStoikovController:
         sigma_bps: float,
         norm_inventory: float,
         sigma_30s_bps: float | None = None,
+        max_half_spread_bps: float | None = None,
     ) -> QuoteDecision:
         """Compute optimal bid/ask quotes given mid-price, alpha, uncertainty, and inventory.
 
@@ -112,6 +113,8 @@ class AvellanedaStoikovController:
             0.5 * self.gamma * (sigma ** 2)
             + (1.0 / self.gamma) * math.log(1.0 + self.gamma / self.kappa),
         )
+        if max_half_spread_bps is not None:
+            half_spread_bps = min(half_spread_bps, float(max_half_spread_bps))
         half_spread_usd = s_t * (half_spread_bps * 1e-4)
 
         eps_price = max(1e-8, s_t * 1e-8)

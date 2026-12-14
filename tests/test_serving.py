@@ -30,7 +30,9 @@ def test_fastapi_endpoints_and_websocket_stream() -> None:
         # 1. GET / and GET /favicon.ico
         r_home = client.get("/")
         assert r_home.status_code == 200
+        assert r_home.headers.get("cache-control") == "no-store"
         assert "MFT Alpha" in r_home.text
+        assert "Retrain on Live Data" in r_home.text
         assert "data:image/svg+xml" in r_home.text
         assert "LIVE 1 Hz" in r_home.text
         assert "activeOrdersBody" in r_home.text
@@ -138,6 +140,12 @@ def test_websocket_live_mode_real_ticks_and_unreachable_warning(monkeypatch) -> 
             assert tick_frame["symbol"] == "BTCUSDT"
             assert tick_frame["mid_price"] == 95123.5
             assert tick_frame["exchange"] == "Binance Futures"
+            # Verify calibrated 5s sigma is not slammed into the +6.0 log_var clamp (20.09 bps)
+            assert tick_frame["sigma_bps"] < 20.0
+            # Verify live half-spread is capped <= 15.0 bps around mid/reservation
+            if tick_frame["ask_quote"] is not None:
+                spread_bps = (tick_frame["ask_quote"] - tick_frame["mid_price"]) / tick_frame["mid_price"] * 1e4
+                assert spread_bps <= 16.0
             assert "attribution" in tick_frame
 
             warn_frame = ws.receive_json()

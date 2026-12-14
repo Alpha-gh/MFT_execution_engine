@@ -138,8 +138,12 @@ class LiveBarRecorder:
         self,
         snap: dict[str, Any],
         ts: datetime | None = None,
-    ) -> None:
-        """Ingest a 1s live tick snapshot into the 5-second bar aggregator."""
+    ) -> list[dict[str, Any]]:
+        """Ingest a 1s live tick snapshot into the 5-second bar aggregator.
+
+        Returns a list of newly finalized 5-second bar dicts (empty while inside
+        the current 5-second bucket).
+        """
         mid = float(snap["mid_price"])
         hi = float(snap.get("high", mid))
         lo = float(snap.get("low", mid))
@@ -169,15 +173,20 @@ class LiveBarRecorder:
             self._cur_buy_vol = buy_v
             self._cur_sell_vol = sell_v
             self._cur_trade_count = t_cnt
-            return
+            return []
 
+        newly_completed: list[dict[str, Any]] = []
         if bucket_ms > self._cur_bucket_ms:
-            self._completed_rows.append(self._finalize_bucket(self._cur_bucket_ms))
+            fin = self._finalize_bucket(self._cur_bucket_ms)
+            self._completed_rows.append(fin)
+            newly_completed.append(fin)
             # Forward-fill any skipped 5s intervals (up to 60 bars = 5m safety cap)
             gap_ms = self._cur_bucket_ms + 5000
             max_gap = min(bucket_ms, self._cur_bucket_ms + 60 * 5000)
             while gap_ms < max_gap:
-                self._completed_rows.append(self._finalize_bucket(gap_ms, close_fill=True))
+                gap_bar = self._finalize_bucket(gap_ms, close_fill=True)
+                self._completed_rows.append(gap_bar)
+                newly_completed.append(gap_bar)
                 gap_ms += 5000
 
             self._cur_bucket_ms = bucket_ms
@@ -199,6 +208,7 @@ class LiveBarRecorder:
             self._cur_buy_vol += buy_v
             self._cur_sell_vol += sell_v
             self._cur_trade_count += t_cnt
+        return newly_completed
 
     async def poll_rest_metrics(self, mid_price: float, force: bool = False) -> None:
         """Poll public Binance Futures depth, open interest, and top-trader LS ratio."""
