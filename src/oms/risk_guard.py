@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from dataclasses import dataclass
@@ -118,6 +119,45 @@ class FeatureDriftMonitor:
             n_bins=n_bins,
             warning_threshold=warning_threshold,
             halt_threshold=halt_threshold,
+        )
+
+    def save(self, path: Path) -> None:
+        """Persist reference quantile bin edges and proportions to JSON."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "warning_threshold": self.warning_threshold,
+            "halt_threshold": self.halt_threshold,
+            "eps": self.eps,
+            "bin_edges": [
+                [None if np.isneginf(x) else ("inf" if np.isposinf(x) else float(x)) for x in edges]
+                for edges in self.bin_edges
+            ],
+            "ref_proportions": [props.tolist() for props in self.ref_proportions],
+        }
+        tmp_path = path.with_suffix(".tmp")
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        tmp_path.replace(path)
+
+    @classmethod
+    def load(cls, path: Path) -> FeatureDriftMonitor:
+        """Load persisted reference quantile bin edges and proportions from JSON."""
+        with open(path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        bin_edges = [
+            np.array(
+                [-np.inf if x is None else (np.inf if x == "inf" else float(x)) for x in edges],
+                dtype=np.float64,
+            )
+            for edges in payload["bin_edges"]
+        ]
+        ref_props = [np.array(p, dtype=np.float64) for p in payload["ref_proportions"]]
+        return cls(
+            bin_edges=bin_edges,
+            ref_proportions=ref_props,
+            warning_threshold=float(payload.get("warning_threshold", 0.25)),
+            halt_threshold=float(payload.get("halt_threshold", 0.40)),
+            eps=float(payload.get("eps", 1e-4)),
         )
 
     def evaluate(self, live_window: np.ndarray) -> DriftReport:

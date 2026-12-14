@@ -26,8 +26,10 @@ from src.models.baselines import HORIZON_NAMES, fit_predict_baselines
 from src.models.dataset import DEFAULT_SYMBOLS, build_purged_splits, detect_feature_columns
 from src.models.distributional_transformer import sigma_from_log_var
 from src.models.ensemble import ENSEMBLE_COMPONENTS
+from src.models.retrain import run_rolling_retrain
 from src.models.train import load_transformer_from_checkpoint, predict_dataset
 from src.oms.exchange_adapter import LivePaperAdapter
+from src.oms.live_recorder import LiveBarRecorder
 from src.oms.order_manager import (
     InvalidOrderTransitionError,
     OrderManager,
@@ -44,6 +46,7 @@ INDEX_HTML_PATH = STATIC_DIR / "index.html"
 RESULTS_DIR = Path("results")
 DATA_FEATURES_DIR = Path("data/features")
 CHECKPOINT_PATH = Path("checkpoints/mft_distributional_best.pt")
+PSI_BINS_DIR = Path("checkpoints/psi_bins")
 
 
 class KillSwitchRequest(BaseModel):
@@ -249,6 +252,13 @@ def _build_symbol_runtimes(app: FastAPI) -> dict[str, SymbolRuntime]:
         test_df = df.slice(test_start + 72 - 1)
         feat_cols = detect_feature_columns(df)
 
+        psi_file = PSI_BINS_DIR / f"{sym}_psi.json"
+        drift_mon = (
+            FeatureDriftMonitor.load(psi_file)
+            if psi_file.exists()
+            else FeatureDriftMonitor.from_parquet(parquet_path)
+        )
+
         rate_limiter = TokenBucketRateLimiter(rate_per_sec=100.0, burst=200)
         runtimes[sym] = SymbolRuntime(
             symbol=sym,
@@ -262,7 +272,7 @@ def _build_symbol_runtimes(app: FastAPI) -> dict[str, SymbolRuntime]:
                 heartbeat_timeout_sec=15.0,
                 initial_capital_usd=controller.max_inventory_usd,
             ),
-            drift_monitor=FeatureDriftMonitor.from_parquet(parquet_path),
+            drift_monitor=drift_mon,
             adapter=LivePaperAdapter(rate_limiter=rate_limiter, maker_fee_bps=-0.5),
             feature_cols=feat_cols,
             timestamps=[str(ts) for ts in test_df["timestamp"].to_list()],
@@ -288,8 +298,21 @@ def _build_symbol_runtimes(app: FastAPI) -> dict[str, SymbolRuntime]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup/shutdown lifecycle loading models, configs, OMS, and RiskGuard."""
+    app.state.retrain_status = {
+        "status": "IDLE",
+        "champion_val_rank_ic": None,
+        "challenger_val_rank_ic": None,
+        "promoted": None,
+        "started_at": None,
+        "finished_at": None,
+        "error": None,
+    }
+    app.state.retrain_task = None
     app.state.runtimes = await asyncio.to_thread(_build_symbol_runtimes, app)
     yield
+    task = getattr(app.state, "retrain_task", None)
+    if task is not None and not task.done():
+        task.cancel()
     for rt in getattr(app.state, "runtimes", {}).values():
         await rt.adapter.close()
 
@@ -392,6 +415,101 @@ async def update_account_size(req: AccountSizeRequest) -> dict[str, Any]:
         }
 
     return {"symbol": sym, "account_size_usd": req.account_size_usd, "updated": updated}
+
+
+def _hot_reload_promoted_state(app: FastAPI) -> None:
+    """Reload promoted Champion checkpoint, ensemble weights, and PSI reference bins."""
+    runtimes: dict[str, SymbolRuntime] = getattr(app.state, "runtimes", {})
+    device = getattr(app.state, "device", torch.device("cpu"))
+    if CHECKPOINT_PATH.exists():
+        model, _ = load_transformer_from_checkpoint(CHECKPOINT_PATH, device=device)
+        app.state.model = model
+
+    ens_data = _load_json_if_exists(RESULTS_DIR / "ensemble_alpha_metrics.json")
+    if "weights" in ens_data:
+        app.state.ensemble_weights = [
+            np.array([ens_data["weights"][h][k] for k in ENSEMBLE_COMPONENTS], dtype=np.float64)
+            for h in HORIZON_NAMES
+        ]
+
+    for sym, rt in runtimes.items():
+        psi_file = PSI_BINS_DIR / f"{sym}_psi.json"
+        if psi_file.exists():
+            rt.drift_monitor = FeatureDriftMonitor.load(psi_file)
+        else:
+            pq = DATA_FEATURES_DIR / f"{sym}_mft.parquet"
+            if pq.exists():
+                rt.drift_monitor = FeatureDriftMonitor.from_parquet(pq)
+
+
+async def _retrain_worker(app: FastAPI) -> None:
+    """Background async retraining task that hot-reloads promoted models."""
+    try:
+        result = await asyncio.to_thread(
+            run_rolling_retrain,
+            symbols=list(DEFAULT_SYMBOLS),
+        )
+        if result.get("promoted"):
+            await asyncio.to_thread(_hot_reload_promoted_state, app)
+
+        app.state.retrain_status = {
+            "status": result["status"],
+            "champion_val_rank_ic": result["champion_val_rank_ic"],
+            "challenger_val_rank_ic": result["challenger_val_rank_ic"],
+            "promoted": result["promoted"],
+            "started_at": app.state.retrain_status.get("started_at"),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "error": None,
+        }
+    except Exception as exc:
+        logger.exception("Background retraining failed: %s", exc)
+        app.state.retrain_status = {
+            "status": "FAILED",
+            "champion_val_rank_ic": None,
+            "challenger_val_rank_ic": None,
+            "promoted": False,
+            "started_at": app.state.retrain_status.get("started_at"),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "error": str(exc),
+        }
+
+
+@app.post("/api/retrain")
+async def trigger_retrain() -> dict[str, Any]:
+    """Trigger asynchronous rolling Champion/Challenger retraining without blocking WS."""
+    existing_task = getattr(app.state, "retrain_task", None)
+    if existing_task is not None and not existing_task.done():
+        return dict(app.state.retrain_status)
+
+    app.state.retrain_status = {
+        "status": "RUNNING",
+        "champion_val_rank_ic": None,
+        "challenger_val_rank_ic": None,
+        "promoted": None,
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": None,
+        "error": None,
+    }
+    app.state.retrain_task = asyncio.create_task(_retrain_worker(app))
+    return dict(app.state.retrain_status)
+
+
+@app.get("/api/retrain/status")
+async def get_retrain_status() -> dict[str, Any]:
+    """Return current retraining status and Champion vs. Challenger Rank IC."""
+    status = dict(getattr(app.state, "retrain_status", {"status": "IDLE"}))
+    hist_path = RESULTS_DIR / "retrain_history.json"
+    history_count = 0
+    if hist_path.exists():
+        try:
+            with open(hist_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                history_count = len(data)
+        except Exception:
+            pass
+    status["history_count"] = history_count
+    return status
 
 
 @dataclass
@@ -613,16 +731,10 @@ async def websocket_live(
     guard.record_heartbeat()
     acct = _SessionAccounting()
 
+    recorder: LiveBarRecorder | None = None
     try:
         if mode == "live":
-            model = getattr(app.state, "model", None)
-            ridge_120s = getattr(app.state, "ridge_120s", None)
-            device = getattr(app.state, "device", torch.device("cpu"))
-            weights = getattr(
-                app.state,
-                "ensemble_weights",
-                [np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
-            )
+            recorder = LiveBarRecorder(symbol=sym)
             estimator = LiveFeatureEstimator(rt.features, rt.feature_cols)
             step_idx = 0
 
@@ -637,6 +749,20 @@ async def websocket_live(
                         }
                     )
                     continue
+
+                mid_live = float(event["mid_price"])
+                await recorder.poll_rest_metrics(mid_live)
+                recorder.record_snapshot(event)
+                recorder.maybe_flush()
+
+                model = getattr(app.state, "model", None)
+                ridge_120s = getattr(app.state, "ridge_120s", None)
+                device = getattr(app.state, "device", torch.device("cpu"))
+                weights = getattr(
+                    app.state,
+                    "ensemble_weights",
+                    [np.array([1.0, 0.0, 0.0]), np.array([1.0, 0.0, 0.0])],
+                )
 
                 estimator.update(event)
                 seq_win, drift_win = estimator.get_seq_and_drift_window()
@@ -712,4 +838,6 @@ async def websocket_live(
     except WebSocketDisconnect:
         logger.debug("WebSocket client disconnected (%s)", sym)
     finally:
+        if recorder is not None:
+            await recorder.close()
         await adapter.close()

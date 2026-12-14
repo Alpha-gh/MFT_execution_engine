@@ -59,6 +59,22 @@
     button.primary { background: var(--blue); border-color: var(--blue); font-weight: 600; }
     button.kill-btn { background: #7f1d1d; border-color: var(--red); color: #fecaca; font-weight: 700; }
     button.kill-btn.tripped { background: var(--green); border-color: var(--green); color: #052e16; }
+    button.retrain-btn {
+      margin-top: 6px;
+      padding: 4px 9px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      background: #1e293b;
+      border-color: var(--border);
+      color: var(--text);
+    }
+    button.retrain-btn.alert {
+      background: #78350f;
+      border-color: var(--amber);
+      color: #fde68a;
+      box-shadow: 0 0 8px rgba(245, 158, 11, 0.45);
+    }
+    button.retrain-btn:disabled { opacity: 0.55; cursor: not-allowed; }
     .speed-wrap { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--muted); }
     .live-badge {
       display: none;
@@ -269,6 +285,8 @@
       <div class="kpi-label">PSI Drift Guard</div>
       <div id="kpiDrift" class="kpi-val pos">OK</div>
       <div id="kpiPsi" class="kpi-sub">PSI: 0.0000</div>
+      <button id="retrainBtn" class="retrain-btn" title="Run Champion/Challenger retraining on latest historical + live bars">Retrain on Live Data</button>
+      <div id="retrainStatus" class="kpi-sub">Retrain: IDLE</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Signal-to-Noise (SNR)</div>
@@ -364,6 +382,55 @@
     const speedValEl = $("speedVal");
     const toggleBtn = $("toggleBtn");
     const killBtn = $("killBtn");
+    const retrainBtn = $("retrainBtn");
+    let retrainPollTimer = null;
+
+    async function pollRetrainStatus() {
+      try {
+        const resp = await fetch("/api/retrain/status");
+        if (!resp.ok) return;
+        const st = await resp.json();
+        const status = st.status || "IDLE";
+        if (status === "RUNNING") {
+          retrainBtn.disabled = true;
+          $("retrainStatus").textContent = "Retrain: RUNNING...";
+          if (!retrainPollTimer) {
+            retrainPollTimer = setInterval(pollRetrainStatus, 2000);
+          }
+          return;
+        }
+        retrainBtn.disabled = false;
+        if (retrainPollTimer) {
+          clearInterval(retrainPollTimer);
+          retrainPollTimer = null;
+        }
+        if (status === "PROMOTED" || status === "REJECTED") {
+          const ch = st.challenger_val_rank_ic !== null ? Number(st.challenger_val_rank_ic).toFixed(4) : "--";
+          const cp = st.champion_val_rank_ic !== null ? Number(st.champion_val_rank_ic).toFixed(4) : "--";
+          $("retrainStatus").textContent = `Retrain: ${status} (Chal ${ch} vs Champ ${cp})`;
+        } else if (status === "FAILED") {
+          $("retrainStatus").textContent = `Retrain: FAILED`;
+        } else {
+          $("retrainStatus").textContent = `Retrain: ${status}`;
+        }
+      } catch (e) {
+        // Ignore transient poll errors
+      }
+    }
+
+    retrainBtn.addEventListener("click", async () => {
+      retrainBtn.disabled = true;
+      $("retrainStatus").textContent = "Retrain: STARTING...";
+      const resp = await fetch("/api/retrain", { method: "POST" });
+      if (resp.ok) {
+        await pollRetrainStatus();
+        if (!retrainPollTimer) {
+          retrainPollTimer = setInterval(pollRetrainStatus, 2000);
+        }
+      } else {
+        retrainBtn.disabled = false;
+      }
+    });
 
     function getAccountSizeUsd() {
       if (accountEl.value === "custom") {
@@ -528,6 +595,7 @@
       $("kpiDrift").textContent = f.drift_status;
       $("kpiDrift").className = `kpi-val ${f.drift_status === "OK" ? "pos" : (f.drift_status === "DRIFT_WARNING" ? "warn" : "neg")}`;
       $("kpiPsi").textContent = `PSI: ${f.psi_score.toFixed(4)}`;
+      retrainBtn.classList.toggle("alert", f.drift_status === "DRIFT_WARNING" || f.drift_status === "DRIFT_HALT");
 
       $("kpiSnr").textContent = f.snr.toFixed(3);
       updateKillUi(f.kill_switch_tripped, f.max_drawdown_usd);
