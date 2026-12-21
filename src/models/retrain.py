@@ -52,12 +52,13 @@ def _merge_historical_and_live_bars(
     if not live_path.exists():
         return hist_bars
 
-    live_bars = pl.read_parquet(live_path).cast(BAR_SCHEMA)
+    live_bars = pl.read_parquet(live_path)
     if live_bars.is_empty():
         return hist_bars
 
+    live_bars = live_bars.cast(hist_bars.schema).select(hist_bars.columns)
     merged = (
-        pl.concat([hist_bars, live_bars], how="vertical")
+        pl.concat([hist_bars, live_bars], how="vertical_relaxed")
         .unique(subset=["timestamp"], keep="last")
         .sort("timestamp")
     )

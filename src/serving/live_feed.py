@@ -31,6 +31,7 @@ class LiveTickAccumulator:
     trade_count: int = 0
     exchange: str = ""
     last_update_ts: float = field(default_factory=time.monotonic)
+    raw_prints: list[tuple[float, float]] = field(default_factory=list)
 
     def on_book_ticker(
         self,
@@ -50,6 +51,8 @@ class LiveTickAccumulator:
         self.last_price = mid
         self.high = mid if self.high is None else max(self.high, mid)
         self.low = mid if self.low is None else min(self.low, mid)
+        self.raw_prints.append((bid, 0.0))
+        self.raw_prints.append((ask, 0.0))
         self.exchange = exchange
         self.last_update_ts = time.monotonic()
 
@@ -71,6 +74,7 @@ class LiveTickAccumulator:
         else:
             self.buy_vol += qty
         self.trade_count += 1
+        self.raw_prints.append((price, qty))
         self.exchange = exchange
         self.last_update_ts = time.monotonic()
 
@@ -96,6 +100,7 @@ class LiveTickAccumulator:
             "best_bid_qty": float(self.best_bid_qty),
             "best_ask_qty": float(self.best_ask_qty),
             "exchange": self.exchange,
+            "prints": list(self.raw_prints),
         }
         # Reset intrabar range & volume for the next 1s window
         self.high = mid
@@ -104,6 +109,7 @@ class LiveTickAccumulator:
         self.buy_vol = 0.0
         self.sell_vol = 0.0
         self.trade_count = 0
+        self.raw_prints.clear()
         return snap
 
 

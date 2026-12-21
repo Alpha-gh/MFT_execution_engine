@@ -1,0 +1,34 @@
+[
+  {
+    "timestamp": "2026-12-14T17:28:50.175987+00:00",
+    "status": "REJECTED",
+    "promoted": false,
+    "champion_val_rank_ic": 0.02200498134738417,
+    "challenger_val_rank_ic": 0.01288966410588704,
+    "weights": {
+      "30s": {
+        "ridge": 0.0,
+        "lightgbm": 1.0,
+        "patch_transformer": 0.0
+      },
+      "120s": {
+        "ridge": 1.0,
+        "lightgbm": 0.0,
+        "patch_transformer": 0.0
+      }
+    },
+    "symbols": [
+      "BTCUSDT",
+      "ETHUSDT",
+      "SOLUSDT"
+    ],
+    "finetune_epochs": 3,
+    "lr": 5e-05,
+    "recent_weight": 2.0,
+    "live_bars_merged": {
+      "BTCUSDT": 1846,
+      "ETHUSDT": 0,
+      "SOLUSDT": 1
+    }
+  }
+]

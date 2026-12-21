@@ -16,8 +16,12 @@ from fastapi.testclient import TestClient
 
 import src.serving.app as serving_app
 from src.models.distributional_transformer import DistributionalPatchTransformer
-from src.models.retrain import apply_promotion_gate, run_rolling_retrain
-from src.oms.live_recorder import LiveBarRecorder
+from src.models.retrain import (
+    _merge_historical_and_live_bars,
+    apply_promotion_gate,
+    run_rolling_retrain,
+)
+from src.oms.live_recorder import BAR_SCHEMA, LiveBarRecorder
 from src.oms.risk_guard import FeatureDriftMonitor
 
 
@@ -261,3 +265,73 @@ def test_retrain_api_endpoints_and_hot_reload(monkeypatch) -> None:
         assert final_status["status"] == "PROMOTED"
         assert final_status["challenger_val_rank_ic"] == 0.0285
         assert reload_called["count"] == 1
+
+
+def test_merge_historical_and_live_bars_swapped_columns(tmp_path: Path) -> None:
+    """Regression test: _merge_historical_and_live_bars handles swapped vwap/volume columns."""
+    pq_dir = tmp_path / "parquet"
+    agg_dir = pq_dir / "aggTrades" / "SOLUSDT"
+    live_dir = tmp_path / "live"
+    agg_dir.mkdir(parents=True, exist_ok=True)
+    live_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = datetime(2026, 12, 14, 10, 0, 0, tzinfo=timezone.utc)
+    agg_df = pl.DataFrame(
+        {
+            "timestamp": [t0, t0 + timedelta(seconds=5)],
+            "agg_trade_id": [1, 2],
+            "price": [100.0, 100.5],
+            "quantity": [10.0, 12.0],
+            "first_trade_id": [1, 2],
+            "last_trade_id": [1, 2],
+            "is_buyer_maker": [False, True],
+        }
+    ).with_columns(pl.col("timestamp").cast(pl.Datetime("ms", "UTC")))
+    agg_df.write_parquet(agg_dir / "2026-12-14.parquet")
+
+    # Live bar parquet has BAR_SCHEMA order (vwap BEFORE volume), whereas build_symbol_bars_from_parquet
+    # produces volume BEFORE vwap. Include one overlapping timestamp and one new timestamp.
+    live_rows = [
+        {
+            "timestamp": t0 + timedelta(seconds=5),
+            "open": 100.5,
+            "high": 100.8,
+            "low": 100.4,
+            "close": 100.6,
+            "vwap": 100.55,
+            "volume": 20.0,
+            "buy_vol": 12.0,
+            "sell_vol": 8.0,
+            "trade_count": 5.0,
+            "bid_depth_1pct": 50.0,
+            "ask_depth_1pct": 40.0,
+            "bid_depth_2pct": 90.0,
+            "ask_depth_2pct": 85.0,
+            "sum_open_interest_value": 1e7,
+            "count_toptrader_long_short_ratio": 1.1,
+        },
+        {
+            "timestamp": t0 + timedelta(seconds=10),
+            "open": 100.6,
+            "high": 101.0,
+            "low": 100.5,
+            "close": 100.9,
+            "vwap": 100.75,
+            "volume": 15.0,
+            "buy_vol": 9.0,
+            "sell_vol": 6.0,
+            "trade_count": 4.0,
+            "bid_depth_1pct": 52.0,
+            "ask_depth_1pct": 41.0,
+            "bid_depth_2pct": 92.0,
+            "ask_depth_2pct": 86.0,
+            "sum_open_interest_value": 1e7,
+            "count_toptrader_long_short_ratio": 1.1,
+        },
+    ]
+    pl.DataFrame(live_rows, schema=BAR_SCHEMA).write_parquet(live_dir / "SOLUSDT_live.parquet")
+
+    merged = _merge_historical_and_live_bars("SOLUSDT", pq_dir, live_dir)
+    assert len(merged) == 3
+    assert merged["close"].to_list() == [100.0, 100.6, 100.9]
+

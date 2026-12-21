@@ -505,6 +505,21 @@ class _SessionAccounting:
             self.recent_fills = deque(maxlen=25)
 
 
+async def _cancel_single_order(
+    om: OrderManager,
+    adapter: LivePaperAdapter,
+    sym: str,
+    order,
+) -> None:
+    try:
+        if order.state != OrderState.PENDING_CANCEL:
+            om.transition_order(order.client_order_id, OrderState.PENDING_CANCEL)
+        await adapter.cancel_order(order.client_order_id, sym)
+        om.transition_order(order.client_order_id, OrderState.CANCELED)
+    except InvalidOrderTransitionError:
+        pass
+
+
 async def _step_oms_and_telemetry(
     step_idx: int,
     timestamp_str: str,
@@ -526,9 +541,19 @@ async def _step_oms_and_telemetry(
     exchange_name: str | None = None,
     precomputed_drift_rep: DriftReport | None = None,
     max_half_spread_bps: float | None = None,
+    prints: list[tuple[float, float]] | None = None,
+    allow_requote: bool = True,
+    requote_threshold_bps: float = 0.0,
 ) -> dict[str, Any]:
     """Execute one OMS / RiskGuard / Avellaneda-Stoikov / Attribution cycle."""
-    tick_fills = await adapter.on_market_tick(sym, hi, lo, mid, vol)
+    tick_fills: list[dict[str, Any]] = []
+    if prints:
+        for trade_price, trade_qty in prints:
+            tick_fills.extend(
+                await adapter.on_price_tick(sym, float(trade_price), float(trade_qty))
+            )
+    if vol > 0.0 or not prints:
+        tick_fills.extend(await adapter.on_market_tick(sym, hi, lo, mid, vol))
     for fill in tick_fills:
         _, applied = om.apply_fill(
             client_order_id=fill["client_order_id"],
@@ -587,16 +612,10 @@ async def _step_oms_and_telemetry(
     ask_q: float | None = None
     snr = abs(mu_bps) / max(sigma_bps, 1e-8)
 
-    for order in om.get_open_orders(sym):
-        try:
-            if order.state != OrderState.PENDING_CANCEL:
-                om.transition_order(order.client_order_id, OrderState.PENDING_CANCEL)
-            await adapter.cancel_order(order.client_order_id, sym)
-            om.transition_order(order.client_order_id, OrderState.CANCELED)
-        except InvalidOrderTransitionError:
-            pass
-
-    if not guard.kill_switch.tripped and drift_rep.status != DriftStatus.DRIFT_HALT:
+    if guard.kill_switch.tripped or drift_rep.status == DriftStatus.DRIFT_HALT:
+        for order in om.get_open_orders(sym):
+            await _cancel_single_order(om, adapter, sym, order)
+    elif allow_requote:
         quote = rt.controller.quote(
             mid_price=mid,
             mu_bps=mu_bps,
@@ -605,37 +624,55 @@ async def _step_oms_and_telemetry(
             sigma_30s_bps=sigma_30,
             max_half_spread_bps=max_half_spread_bps,
         )
-        bid_q, ask_q = quote.bid_quote, quote.ask_quote
+        target_bid, target_ask = quote.bid_quote, quote.ask_quote
         if drift_rep.spread_multiplier > 1.0:
             widened_usd = mid * (quote.half_spread_bps * drift_rep.spread_multiplier * 1e-4)
-            if bid_q is not None:
-                bid_q = max(1e-8, quote.reservation_price - widened_usd)
-            if ask_q is not None:
-                ask_q = max(
-                    (bid_q or quote.reservation_price) + 1e-8,
+            if target_bid is not None:
+                target_bid = max(1e-8, quote.reservation_price - widened_usd)
+            if target_ask is not None:
+                target_ask = max(
+                    (target_bid or quote.reservation_price) + 1e-8,
                     quote.reservation_price + widened_usd,
                 )
 
-        for side, q_price in (("BUY", bid_q), ("SELL", ask_q)):
+        for side, q_price in (("BUY", target_bid), ("SELL", target_ask)):
+            side_orders = [o for o in om.get_open_orders(sym) if o.side == side]
             if q_price is None:
+                for order in side_orders:
+                    await _cancel_single_order(om, adapter, sym, order)
                 continue
-            qty = rt.controller.compute_order_qty(q_price)
-            if qty <= 0.0:
+
+            new_qty = rt.controller.compute_order_qty(q_price)
+            if new_qty <= 0.0:
+                for order in side_orders:
+                    await _cancel_single_order(om, adapter, sym, order)
                 continue
-            allowed, _ = guard.validate_order(sym, side, q_price, qty, mid, pos.qty)
+
+            if len(side_orders) == 1 and requote_threshold_bps > 0.0:
+                resting = side_orders[0]
+                shift_bps = abs(q_price - resting.price) / max(resting.price, 1e-8) * 1e4
+                qty_diff_ratio = abs(new_qty - resting.qty) / max(resting.qty, 1e-8)
+                if shift_bps <= requote_threshold_bps and qty_diff_ratio <= 0.05:
+                    continue
+
+            for order in side_orders:
+                await _cancel_single_order(om, adapter, sym, order)
+
+            allowed, _ = guard.validate_order(sym, side, q_price, new_qty, mid, pos.qty)
             if not allowed:
-                if side == "BUY":
-                    bid_q = None
-                else:
-                    ask_q = None
                 continue
-            o = om.create_order(sym, side, q_price, qty)
-            ack = await adapter.place_limit_order(o.client_order_id, sym, side, q_price, qty)
+            o = om.create_order(sym, side, q_price, new_qty)
+            ack = await adapter.place_limit_order(o.client_order_id, sym, side, q_price, new_qty)
             om.transition_order(o.client_order_id, OrderState.OPEN, ack.get("exchange_order_id"))
 
-    directional_alpha = (net_pnl + acct.fees_total - acct.spread_capture) - acct.adverse_selection
-
     open_orders = om.get_open_orders(sym)
+    for o in open_orders:
+        if o.side == "BUY" and bid_q is None:
+            bid_q = o.price
+        elif o.side == "SELL" and ask_q is None:
+            ask_q = o.price
+
+    directional_alpha = (net_pnl + acct.fees_total - acct.spread_capture) - acct.adverse_selection
     active_orders = [
         {
             "client_order_id": o.client_order_id,
@@ -802,6 +839,9 @@ async def websocket_live(
                     exchange_name=event.get("exchange"),
                     precomputed_drift_rep=last_drift_rep,
                     max_half_spread_bps=15.0,
+                    prints=event.get("prints"),
+                    allow_requote=bool(completed_bars) or (step_idx == 0),
+                    requote_threshold_bps=1.0,
                 )
                 await websocket.send_json(frame)
                 step_idx += 1

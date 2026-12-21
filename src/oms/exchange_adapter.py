@@ -127,18 +127,13 @@ class LivePaperAdapter(BaseExchangeAdapter):
     async def get_positions(self) -> dict[str, float]:
         return dict(self.positions)
 
-    async def on_market_tick(
+    def _match_open_orders(
         self,
         symbol: str,
-        high: float,
-        low: float,
-        close: float,
-        volume: float,
+        low_price: float,
+        high_price: float,
     ) -> list[dict[str, Any]]:
-        """Simulate maker fills for resting paper orders on ``symbol``."""
-        if volume <= 0.0:
-            return []
-
+        """Match resting paper orders against a price range ``[low_price, high_price]``."""
         sym = symbol.upper()
         fills: list[dict[str, Any]] = []
         fee_mult = self.maker_fee_bps * 1e-4
@@ -149,7 +144,7 @@ class LivePaperAdapter(BaseExchangeAdapter):
                 continue
 
             is_buy = o["side"] == "BUY"
-            triggered = (low <= o["price"]) if is_buy else (high >= o["price"])
+            triggered = (low_price <= o["price"]) if is_buy else (high_price >= o["price"])
             if not triggered:
                 continue
 
@@ -174,8 +169,31 @@ class LivePaperAdapter(BaseExchangeAdapter):
                     "fee_usd": fee_usd,
                 }
             )
-
         return fills
+
+    async def on_price_tick(
+        self,
+        symbol: str,
+        trade_price: float,
+        trade_qty: float = 0.0,
+    ) -> list[dict[str, Any]]:
+        """Check resting paper orders against a single live trade or touch print."""
+        if trade_price <= 0.0:
+            return []
+        return self._match_open_orders(symbol, low_price=trade_price, high_price=trade_price)
+
+    async def on_market_tick(
+        self,
+        symbol: str,
+        high: float,
+        low: float,
+        close: float,
+        volume: float,
+    ) -> list[dict[str, Any]]:
+        """Simulate maker fills for resting paper orders on ``symbol``."""
+        if volume <= 0.0:
+            return []
+        return self._match_open_orders(symbol, low_price=low, high_price=high)
 
 
 class BinanceTestnetAdapter(BaseExchangeAdapter):

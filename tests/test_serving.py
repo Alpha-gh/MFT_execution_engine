@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 import src.serving.app as serving_app
 from src.oms.exchange_adapter import BinanceTestnetAdapter
 from src.serving.app import app
+from src.serving.live_feed import LiveTickAccumulator
 
 
 def test_binance_base_url_env_override(monkeypatch) -> None:
@@ -151,4 +152,67 @@ def test_websocket_live_mode_real_ticks_and_unreachable_warning(monkeypatch) -> 
             warn_frame = ws.receive_json()
             assert warn_frame["type"] == "warning"
             assert "unreachable" in warn_frame["warning"].lower()
+
+
+def test_live_mode_passive_fills_and_resting_persistence(monkeypatch) -> None:
+    """Verify raw @aggTrade/@bookTicker prints fill resting orders before 5s re-quoting."""
+    acc = LiveTickAccumulator()
+    acc.on_book_ticker(99.9, 5.0, 100.1, 5.0, "Binance Futures")
+    acc.on_trade(99.8, 1.5, True, "Binance Futures")
+    snap = acc.pop_snapshot()
+    assert snap is not None
+    assert (99.8, 1.5) in snap["prints"]
+    assert (99.9, 0.0) in snap["prints"]
+
+    async def _fake_stream(symbol: str, emit_interval_sec: float = 1.0):
+        # Frame 0: initial quote placement around 100.0
+        yield {
+            "type": "tick",
+            "mid_price": 100.0,
+            "high": 100.0,
+            "low": 100.0,
+            "volume": 0.0,
+            "buy_vol": 0.0,
+            "sell_vol": 0.0,
+            "trade_count": 0,
+            "best_bid_qty": 10.0,
+            "best_ask_qty": 10.0,
+            "exchange": "Binance Futures",
+            "prints": [],
+        }
+        # Frame 1 (1s later, same 5s bar): aggressive sell trade prints at 98.0 -> fills resting BUY
+        yield {
+            "type": "tick",
+            "mid_price": 100.0,
+            "high": 100.0,
+            "low": 98.0,
+            "volume": 2.0,
+            "buy_vol": 0.0,
+            "sell_vol": 2.0,
+            "trade_count": 1,
+            "best_bid_qty": 10.0,
+            "best_ask_qty": 10.0,
+            "exchange": "Binance Futures",
+            "prints": [(98.0, 2.0)],
+        }
+
+    monkeypatch.setattr(serving_app, "stream_live_snapshots", _fake_stream)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live?symbol=SOLUSDT&mode=live&account_size=10000") as ws:
+            f0 = ws.receive_json()
+            assert f0["open_orders_count"] == 2
+            resting_bid = f0["bid_quote"]
+            resting_ask = f0["ask_quote"]
+            assert resting_bid is not None and resting_ask is not None
+
+            f1 = ws.receive_json()
+            # Resting BUY filled on 98.0 print; resting SELL persisted untouched (same 5s bar)
+            assert len(f1["recent_fills"]) == 1
+            assert f1["recent_fills"][0]["side"] == "BUY"
+            assert f1["recent_fills"][0]["price"] == resting_bid
+            assert f1["inventory_usd"] > 0.0
+            assert f1["open_orders_count"] == 1
+            assert f1["ask_quote"] == resting_ask
+
 
